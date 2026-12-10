@@ -1,4 +1,25 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import {routeOsmFiles} from './routeOsmFiles';
+import {loadOsmFiles} from './loadOsmFiles';
+import {groupQueue} from './queueGroups';
+import {nearestOsmNode,anchorColor} from './osmNodeSnap';
+import {osmNodeMarkers} from './osmNodeMarkers';
+import {areaExportSelection} from './areaExportSelection';
+import {mapColors} from './mapColors';
+import {uniqueAreaStopPoints} from './areaStopPoints';
+import {dismissOtherCorridors} from './areaBulkDecisions';
+import {createAreaAnalysisGuard} from './areaAnalysisGuard';
+import {areaOsmFile} from './areaOsmFiles';
+import {approveArea,invalidateAreaApprovals,invalidateChangedGeometry,corridorTags,invalidateChangedTags,migrateLegacyApprovals,isExportable,selectedApprovals,exportSnapshotIsCurrent,reopenAreaApproval,type QueueEntry} from './reviewQueue';
+import {readAreaReview,saveAreaReview} from './areaReviewStorage';
+import { previewMerge, mergeAnchors, captureMergeSnapshot, undoMerge, mergedDecisions, type MergeSnapshot } from './reviewMerge';
+import { findAreaCrossings } from './areaCrossings';
+import { verifyOsmWay, verifyReviewTags } from './osmVerification';
+import { generateOsmChange, requiredWayIds, type VerifiedWay } from './osmChange';
+import { topologyErrors } from './areaTopology';
+import { populationStats, municipalityOverview, stopAreaOverview, ratioOverview, overviewFilters, type OverviewSelection } from './overview';
+import { lengthRanges, lengthMatches as lengthMatchesFilter, matchesCase, isComparable as isComparableFilter, qualityMatches as qualityMatchesFilter, addMatches as addMatchesFilter, stopAreaMatches as stopAreaMatchesFilter, municipalityMatches as municipalityMatchesFilter } from './filters';
+import { ratioForMode, classifyForMode, isDeviationForMode } from './comparison';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import OLMap from 'ol/Map';
 import View from 'ol/View';
 import TileLayer from 'ol/layer/Tile';
@@ -7,23 +28,28 @@ import VectorSource from 'ol/source/Vector';
 import OSM from 'ol/source/OSM';
 import XYZ from 'ol/source/XYZ';
 import GeoJSON from 'ol/format/GeoJSON';
-import { Circle as CircleStyle, Fill, Icon, Stroke, Style, Text } from 'ol/style';
+import { Circle as CircleStyle, Fill, Stroke, Style, Text } from 'ol/style';
 import Overlay from 'ol/Overlay';
+import Draw from 'ol/interaction/Draw';
+import Modify from 'ol/interaction/Modify';
+import Snap from 'ol/interaction/Snap';
+import LineString from 'ol/geom/LineString';
+import Point from 'ol/geom/Point';
+import { fromLonLat, toLonLat } from 'ol/proj';
+import { getDistance, getLength as getGeographicLength } from 'ol/sphere';
+import Feature from 'ol/Feature';
+import MultiLineString from 'ol/geom/MultiLineString';
+import { findOsmCandidates, type OsmCandidate } from './osmCandidateAnalysis';
+import { buildAreaNetwork } from './areaNetwork';
+import { buildCandidateCorridors } from './areaCandidateCorridors';
 import { createEmpty, extend, isEmpty } from 'ol/extent';
 import { defaults as defaultControls } from 'ol/control/defaults';
 type FeatureCollection = { type: 'FeatureCollection'; features: Array<{ properties?: Record<string, unknown> | null; [key: string]: unknown }> };
 
-type StopPointInfo = { gid: string; name: string; stop_area_number: string; number: string; designation: string; source: 'gws'|'historical'|'gid_only' };
-function stopLabel(point: StopPointInfo|undefined, gid: string) {
-  if (!point?.name) return `GID ${gid}`;
-  return `${point.name}${point.stop_area_number ? ` (${point.stop_area_number})` : ''}${point.designation ? `, läge ${point.designation}` : ''}`;
-}
-function stopSourceLabel(point: StopPointInfo|undefined) {
-  return point?.source === 'historical' ? 'Historisk uppgift' : point?.source === 'gid_only' || !point ? 'Ej identifierat' : '';
-}
-type Case = { quality_category?: string; case_id: string; grid_cell: string; severity_band: string; start_gid: string; end_gid: string; related_directed_links: number; otp_60_length_ratio: number|null; details?: Record<string,string|number|null>; contains_add?: boolean|null; municipalities?: Array<{number:string;name:string}>; stop_areas?: Array<{gid:string;name:string|null}>; start_stop_point?: StopPointInfo; end_stop_point?: StopPointInfo };
+type Case = { quality_category?: string; case_id: string; grid_cell: string; severity_band: string; start_gid: string; end_gid: string; related_directed_links: number; otp_60_length_ratio: number|null; details?: Record<string,string|number|null>; contains_add?: boolean|null; municipalities?: Array<{number:string;name:string}>; stop_areas?: Array<{gid:string;name:string|null}> };
 type Cluster = { cluster_id:string; directed_cases:number; add_cases:number; no_add_cases:number; max_saved_m:number; case_ids:string[] }; 
 type Review = { decision: string; reason: string; comment: string; reviewer: string };
+type OsmQueueEntry = QueueEntry;
 type Data = { cases: Case[]; gkm: FeatureCollection; otp: FeatureCollection; add?: FeatureCollection; stop_points?: FeatureCollection; category_counts?: Record<string,number> };
 const categoryOptions = [{value:'ALL',label:'Alla gånglänkar'},{value:'SIMILAR',label:'Likvärdig längd (±10 %)'},{value:'SLIGHTLY_SHORT',label:'OTP 10–25 % kortare'},{value:'MODERATELY_SHORT',label:'OTP 25–50 % kortare'},{value:'VERY_SHORT',label:'OTP över 50 % kortare'},{value:'LONGER',label:'OTP över 10 % längre'},{value:'NO_ROUTE',label:'Ingen OTP-rutt'},{value:'NOT_ELIGIBLE',label:'Saknar aktuella hållplatslägen'},{value:'OTHER',label:'Övriga/ej jämförbara'}];
 const qualityOptions = [
@@ -48,35 +74,126 @@ function exportCsv(cases: Case[], reviews: Record<string,Review>) {
   const blob = new Blob(['\\uFEFF'+lines.join('\\r\\n')],{type:'text/csv;charset=utf-8'});
   const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href=url; link.download='walk_review_decisions.csv'; link.click(); URL.revokeObjectURL(url);
 }
-const startSymbolSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
-  <circle cx="12" cy="12" r="10" fill="#15803d" stroke="white" stroke-width="2"/>
-  <path d="M7.5 5.5 L18.5 12 L7.5 18.5 Z" fill="white"/>
-</svg>`;
-const startSymbolUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(startSymbolSvg)}`;
-
-function StartSymbol() {
-  return <svg viewBox="0 0 24 24" width="100%" height="100%" aria-hidden="true" focusable="false">
-    <path d="M7.5 5.5 L18.5 12 L7.5 18.5 Z" fill="currentColor"/>
-  </svg>;
-}
-
 export default function App() {
+  const [initialWorkspace]=useState(()=>{try{return JSON.parse(localStorage.getItem('gkm-workspace-v1')??'{}')??{};}catch{return {};}});
+  const restoredAnalysisRef=useRef(false);
+  const mapScopeRef=useRef<string|null>(null);
+  const [initialMapPosition]=useState(()=>{try{return JSON.parse(localStorage.getItem('gkm-map-position-v1')??'null');}catch{return null;}});
   const mapNode = useRef<HTMLDivElement>(null);
   const mapRef = useRef<OLMap|null>(null);
   const baseLayerRef = useRef<TileLayer<OSM|XYZ>|null>(null);
   const [baseMap,setBaseMap] = useState<'osm'|'aerial'>('osm');
-  const [activeView,setActiveView] = useState<'overview'|'map'>('map');
+  const [activeView,setActiveView] = useState<'overview'|'map'|'queue'>(initialWorkspace.activeView==='queue'||initialWorkspace.activeView==='overview'?initialWorkspace.activeView:'map');
   const [stopAreaMinCount,setStopAreaMinCount] = useState(0);
   const [stopAreaSort,setStopAreaSort] = useState<'deviations'|'share'|'total'|'name'>('deviations');
-  const [stopAreaSelected,setStopAreaSelected] = useState('');
+  const [stopAreaSelected,setStopAreaSelected] = useState<string>(initialWorkspace.area??'');
+  const [sidebarPerspective,setSidebarPerspective] = useState<'routes'|'areas'>(initialWorkspace.perspective==='areas'?'areas':'routes');
+  const [areaQuery,setAreaQuery] = useState('');
+  const [areaDeviationOnly,setAreaDeviationOnly] = useState(false);
   const [deviationsOnly,setDeviationsOnly] = useState(false);
   const [municipalityMinCount,setMunicipalityMinCount] = useState(100);
   const [municipalitySort,setMunicipalitySort] = useState<'low'|'high'|'partial'|'total'|'name'|'add'|'addUnknown'>('low');
 
+  const osmCandidateSource = useRef(new VectorSource<Feature<LineString>>());
+  const divergenceSource = useRef(new VectorSource());
+  const divergenceSegmentSource = useRef(new VectorSource());
+  const provisionalGapSource = useRef(new VectorSource());
+  const osmConnectionSource = useRef(new VectorSource());
+  const connectedProposalSource = useRef(new VectorSource<Feature<LineString>>());
+  const connectedDraftCandidateRef = useRef<string|null>(null);
+  const osmAnchorSource = useRef(new VectorSource<Feature<Point>>());
+  const osmAnchorModifyRef = useRef<Modify|null>(null);
+  const osmAnchorSnapRef = useRef<Snap|null>(null);
+  const osmWalkwaySource = useRef(new VectorSource<Feature<LineString>>());
+  const osmCrossingSource = useRef(new VectorSource<Feature<LineString>>());
+  const osmNodeSource=useRef(new VectorSource<Feature<Point>>());
+  const osmNodeLayerRef=useRef<VectorLayer<VectorSource<Feature<Point>>>|null>(null);
+  const [showOsmNodes,setShowOsmNodes]=useState(false);
+  const [osmWalkwayStatus,setOsmWalkwayStatus] = useState('');
+  const [editingOsmAnchors,setEditingOsmAnchors] = useState(false);
+  const [anchorRevision,setAnchorRevision] = useState(0);
+  const [showOsmConnections,setShowOsmConnections] = useState(true);
+  const [provisionalGaps,setProvisionalGaps] = useState<FeatureCollection|null>(null);
+  const [provisionalGapsError,setProvisionalGapsError] = useState('');
+  const [divergenceSegments,setDivergenceSegments] = useState<FeatureCollection|null>(null);
+  const [divergenceSegmentsError,setDivergenceSegmentsError] = useState('');
+  const [divergenceData,setDivergenceData] = useState<FeatureCollection|null>(null);
+  const [divergenceError,setDivergenceError] = useState('');
+  const [selectedDivergences,setSelectedDivergences] = useState<Array<{id:string; affectedPairs:number; segmentInstances:number; medianLength:number|null; maxDistance:number|null}>>([]);
+  const [showDivergences,setShowDivergences] = useState(true);
+  const [highlightedDivergence,setHighlightedDivergence] = useState<string|null>(null);
+  const highlightedDivergenceRef = useRef<string|null>(null);
+  highlightedDivergenceRef.current = highlightedDivergence;
+  const [osmCandidates,setOsmCandidates] = useState<OsmCandidate[]>([]);
+  const [activeOsmCandidate,setActiveOsmCandidate] = useState<number|null>(null);
+  const [draftAreaCorridor,setDraftAreaCorridor] = useState<number|null>(null);
+  const draftAreaCorridorRef = useRef<number|null>(null);
+  const rejectedAreaAnchorsRef=useRef<Record<number,number[][]>>({});
+  const [mergedAway,setMergedAway]=useState<Record<number,number>>({});
+  const areaStorageRef=useRef<{area:string;signature:string}|null>(null);
+  const areaDraftsRef = useRef<Record<number,{coordinates:number[][];anchors:Array<{coordinates:number[];endpoint:number;wayId:string;nodeId:string|null;suggestedWayId?:string}>;highway?:string;surface?:string}>>({});
+  const [areaCorridorDecisions,setAreaCorridorDecisions] = useState<Record<number,'keep'|'reject'>>({});
+  const [showRejectedCorridors,setShowRejectedCorridors] = useState(false);
+  const [bulkDismissed,setBulkDismissed]=useState<number[]>([]);
+  const [osmAnalysisBusy,setOsmAnalysisBusy] = useState(false);
+  const areaAnalysisGuard=useRef(createAreaAnalysisGuard());
+  const [osmAnalysisSummary,setOsmAnalysisSummary] = useState('');
+  const osmDraftSource = useRef(new VectorSource<Feature<LineString>>());
+  const osmDrawRef = useRef<Draw|null>(null);
+  const osmModifyRef = useRef<Modify|null>(null);
+  const osmSnapRef = useRef<Snap|null>(null);
+  const [osmEditMode,setOsmEditMode] = useState<'idle'|'draw'|'modify'>('idle');
+  const [osmDraftCount,setOsmDraftCount] = useState(0);
+  const [areaTagRevision,setAreaTagRevision]=useState(0);
+  const [osmHighway,setOsmHighway] = useState('footway');
+  const [osmSurface,setOsmSurface] = useState('');
+  const [osmNote,setOsmNote] = useState('');
+  const [osmStatus,setOsmStatus] = useState('');
+  const [osmQueue,setOsmQueue] = useState<Record<string,OsmQueueEntry>>(()=>{
+    try{
+      const value:unknown=JSON.parse(localStorage.getItem('gkm-osm-proposal-queue-v1')??'{}');
+      return value&&typeof value==='object'&&!Array.isArray(value)?migrateLegacyApprovals(value as Record<string,OsmQueueEntry>):{};
+    }catch{return {};}
+  });
+  const osmQueueRef=useRef(osmQueue);
+  osmQueueRef.current=osmQueue;
+  const exportBusyRef=useRef(false);
+  const [pendingAreaOpen,setPendingAreaOpen]=useState<string|null>(null);
+  const [pendingRouteOpen,setPendingRouteOpen]=useState<string|null>(null);
+  const [queueOpenError,setQueueOpenError]=useState('');
+  const [queueExportStatus,setQueueExportStatus]=useState('');
+  const [osmQueueFilter,setOsmQueueFilter] = useState<'all'|'draft'|'approved'|'rejected'|'stale'>('all');
+  const [osmExportSelection,setOsmExportSelection] = useState<string[]>([]);
+  useEffect(()=>{try{localStorage.setItem('gkm-osm-proposal-queue-v1',JSON.stringify(osmQueue));}catch(error){console.error('Kunde inte spara OSM-kön',error);}},[osmQueue]);
+  const saveOsmQueueEntry=(status:OsmQueueEntry['status'])=>{
+    const candidateId=highlightedDivergence;
+    const geometry=osmDraftSource.current.getFeatures()[0]?.getGeometry();
+    if(!candidateId||!geometry||geometry.getCoordinates().length<2){setOsmStatus('Välj en kandidat och skapa ett redigerbart förslag först.');return;}
+    setOsmQueue(previous=>({...previous,[candidateId]:{status,caseId:selected,note:osmNote,updatedAt:new Date().toISOString(),coordinates:geometry.getCoordinates().map(c=>[...c]),highway:osmHighway,surface:osmSurface,anchors:connectedDraftCandidateRef.current===candidateId?osmAnchorSource.current.getFeatures().map(f=>({endpoint:Number(f.get('endpoint_index')),wayId:String(f.get('osm_way_id')??''),position:[...(f.getGeometry()?.getCoordinates()??[])]})):[]}}));
+    setOsmStatus('Förslag '+candidateId+' sparat lokalt.');
+  };
+  const restoreOsmQueueEntry=(candidateId:string)=>{
+    const entry=osmQueue[candidateId];
+    if(!entry||!Array.isArray(entry.coordinates)||entry.coordinates.length<2){setOsmStatus('Sparat förslag saknar giltig geometri.');return;}
+    osmDraftSource.current.clear();
+    osmDraftSource.current.addFeature(new Feature(new LineString(entry.coordinates)));
+    connectedDraftCandidateRef.current=null;
+    setHighlightedDivergence(candidateId);
+    setEditingOsmAnchors(false);
+    setOsmDraftCount(1);
+    setOsmEditMode('idle');
+    setOsmHighway(entry.highway);
+    setOsmSurface(entry.surface);
+    setOsmNote(entry.note);
+    setOsmStatus('Förslag '+candidateId+' återställt. Välj redigeringsläge för att ändra geometrin.');
+  };
   const gkmSource = useRef(new VectorSource()); const otpSource = useRef(new VectorSource()); const addSource = useRef(new VectorSource()); const stopSource = useRef(new VectorSource());
+  const activeOsmCandidateRef=useRef<number|null>(null);
+  const osmDraftCountRef=useRef(0);
+  const osmEditModeRef=useRef<'idle'|'draw'|'modify'>('idle');
   const selectedRef = useRef(''); const clusterModeRef = useRef(false);
   const popupNode = useRef<HTMLDivElement>(null);
-  const [pointInfo,setPointInfo] = useState<{id:string;role:string;name:string;stop_area_number:string;designation:string;source:string}|null>(null);
+  const [pointInfo,setPointInfo] = useState<{id:string;role:string}|null>(null);
   const [inspected,setInspected] = useState<'stop'|'gkm'|'otp'|null>(null);
   const [clusters,setClusters] = useState<Cluster[]>([]); const [clusterId,setClusterId] = useState(''); const [showClusterAll,setShowClusterAll]= useState(true);
   const [reviewPanelOpen,setReviewPanelOpen] = useState(true); const [data,setData] = useState<Data|null>(null); const [error,setError] = useState('');
@@ -100,63 +217,889 @@ export default function App() {
       console.error('Kunde inte spara granskningar lokalt', err);
     }
   }, [reviews]);
+  activeOsmCandidateRef.current=activeOsmCandidate;
+  osmDraftCountRef.current=osmDraftCount;osmEditModeRef.current=osmEditMode;
   selectedRef.current=selected; clusterModeRef.current=Boolean(clusterId&&showClusterAll);
   const [visibleLimit,setVisibleLimit] = useState(150);
   const [copiedId,setCopiedId] = useState("");
   const [caseQuery,setCaseQuery] = useState("");
+  const [candidateSearchMessage,setCandidateSearchMessage] = useState('');
   const [lengthRange,setLengthRange] = useState<number|null>(null);
   const [qualityFilter,setQualityFilter] = useState('ALL'); const [filter,setFilter] = useState('ALL'); const [municipalitiesSelected,setMunicipalitiesSelected] = useState<string[]>([]); const [municipalityQuery,setMunicipalityQuery] = useState(''); const [addGeometryMode,setAddGeometryMode] = useState<'overlap'|'source'|'both'>('overlap'); const [showGkm,setShowGkm] = useState(true); const [showOtp,setShowOtp] = useState(true); const [showPoints,setShowPoints] = useState(true); const [showAdd,setShowAdd] = useState(true);
   useEffect(()=>{fetch(`${import.meta.env.BASE_URL}add-shortcuts-clusters.json`).then(r=>r.ok?r.json():null).then(d=>{if(d?.clusters)setClusters(d.clusters);}).catch(()=>{});},[]);
-  useEffect(()=>{fetch(`${import.meta.env.BASE_URL}review-data.json`).then(r=>{if(!r.ok)throw Error('Ingen granskningsdata hittades. Kör exportscriptet.');return r.json();}).then((d:Data)=>{setData(d);setSelected(d.cases[0]?.case_id ?? '');}).catch(e=>setError(String(e)));},[]);
+  useEffect(()=>{fetch(`${import.meta.env.BASE_URL}walk-divergence-candidates.geojson`).then(r=>{if(!r.ok)throw Error(`HTTP ${r.status}`);return r.json();}).then((d:FeatureCollection)=>{if(d.type!=='FeatureCollection'||!Array.isArray(d.features))throw Error('Ogiltig GeoJSON');setDivergenceData(d);}).catch(e=>setDivergenceError('Kandidatfilen kunde inte läsas: '+String(e)));},[]);
+  useEffect(()=>{fetch(`${import.meta.env.BASE_URL}walk-divergence-segments.geojson`).then(r=>{if(!r.ok)throw Error(`HTTP ${r.status}`);return r.json();}).then((d:FeatureCollection)=>{if(d.type!=='FeatureCollection'||!Array.isArray(d.features))throw Error('Ogiltig GeoJSON');setDivergenceSegments(d);}).catch(e=>setDivergenceSegmentsError('Segmentfilen saknas eller kunde inte läsas: '+String(e)));},[]);
+  useEffect(()=>{fetch(`${import.meta.env.BASE_URL}amhult-provisional-missing-osm.geojson`).then(r=>{if(!r.ok)throw Error(`HTTP ${r.status}`);return r.json();}).then((d:FeatureCollection)=>{if(d?.type!=='FeatureCollection'||!Array.isArray(d.features))throw Error('Ogiltig GeoJSON');setProvisionalGaps(d);setProvisionalGapsError('');}).catch(e=>setProvisionalGapsError('Förslagsfilen kunde inte läsas: '+String(e)));},[]);
+  useEffect(()=>{fetch(`${import.meta.env.BASE_URL}review-data.json`).then(r=>{if(!r.ok)throw Error('Ingen granskningsdata hittades. Kör exportscriptet.');return r.json();}).then((d:Data)=>{setData(d);setSelected(d.cases.find(c=>c.case_id===initialWorkspace.selected)?.case_id??d.cases[0]?.case_id??'');}).catch(e=>setError(String(e)));},[]);
   useEffect(()=>{
     if(!mapNode.current)return;
     const popup = new Overlay({element:popupNode.current!,offset:[0,-18],positioning:'bottom-center',stopEvent:false});
     const baseLayer = new TileLayer({source:new OSM()});
     baseLayerRef.current = baseLayer;
-    const map = new OLMap({target:mapNode.current,layers:[
+    const osmNodeLayer=new VectorLayer({source:osmNodeSource.current,zIndex:106,visible:false,style:new Style({image:new CircleStyle({radius:4,fill:new Fill({color:'#fff'}),stroke:new Stroke({color:'#475569',width:1.5})})})});
+    osmNodeLayerRef.current=osmNodeLayer;
+    const map = new OLMap({target:mapNode.current,layers:[osmNodeLayer,
       baseLayer,
       new VectorLayer({source:gkmSource.current,style:feature=>new Style({stroke:new Stroke({color:clusterModeRef.current&&feature.get('case_id')!==selectedRef.current?'rgba(37,99,235,0.20)':'#2563eb',width:!clusterModeRef.current||feature.get('case_id')===selectedRef.current?6:2})})}),
       new VectorLayer({source:otpSource.current,style:feature=>new Style({stroke:new Stroke({color:clusterModeRef.current&&feature.get('case_id')!==selectedRef.current?'rgba(234,88,12,0.20)':'#ea580c',width:!clusterModeRef.current||feature.get('case_id')===selectedRef.current?5:2,lineDash:[8,5]})})}),
-      new VectorLayer({source:addSource.current,style:feature=>new Style({stroke:new Stroke({color:feature.get('geometry_role')==='source'?'#a21caf':'#db2777',width:feature.get('geometry_role')==='source'?3:7,lineDash:feature.get('geometry_role')==='source'?[7,5]:undefined})})}),
-      new VectorLayer({source:stopSource.current,style:feature=>{
+      new VectorLayer({source:addSource.current,style:feature=>new Style({stroke:new Stroke({color:feature.get('geometry_role')==='source'?mapColors.addSource:mapColors.addOverlap,width:feature.get('geometry_role')==='source'?3:7,lineDash:feature.get('geometry_role')==='source'?[7,5]:undefined})})}),
+      new VectorLayer({source:osmCandidateSource.current,zIndex:105,style:feature=>{if(feature.get('hidden_by_review'))return undefined;const i=feature.get('candidate_index');const primary=i===activeOsmCandidateRef.current,secondary=i===mergeHighlightRef.current,preview=i===-1;const style=new Style({zIndex:preview?3:primary||secondary?2:1,stroke:new Stroke({color:preview?mapColors.mergePreview:primary?mapColors.selectedCorridor:secondary?mapColors.secondaryCorridor:mapColors.corridor,width:primary||secondary||preview?7:3,lineDash:preview?[8,4]:undefined})});return primary?[new Style({zIndex:2,stroke:new Stroke({color:mapColors.selectionOutline,width:11})}),style]:style;}}),
+      new VectorLayer({source:osmDraftSource.current,zIndex:104,style:[new Style({stroke:new Stroke({color:'#ffffff',width:10})}),new Style({stroke:new Stroke({color:mapColors.draft,width:6,lineDash:[10,5]})})]}),
+      new VectorLayer({source:stopSource.current,zIndex:110,style:feature=>{
+        if(feature.get('area_stop_marker'))return new Style({image:new CircleStyle({radius:13,fill:new Fill({color:mapColors.areaStop}),stroke:new Stroke({color:'#fff',width:2})}),text:new Text({text:String(feature.get('designation')??'?'),font:'bold 12px sans-serif',fill:new Fill({color:'#fff'})})});
         const start=feature.get('role')==='start';
         const active=!clusterModeRef.current||feature.get('case_id')===selectedRef.current;
-        return new Style({
-          image: active && start
-            ? new Icon({src:startSymbolUrl,anchor:[0.5,0.5],scale:1})
-            : new CircleStyle({
-                radius:active?11:3,
-                fill:new Fill({color:active?'#b91c1c':'rgba(100,116,139,0.35)'}),
-                stroke:new Stroke({color:active?'#fff':'rgba(100,116,139,0.35)',width:active?2:1})
-              }),
-          text:active && !start
-            ? new Text({text:'⚑',font:'bold 13px sans-serif',fill:new Fill({color:'#fff'})})
-            : undefined
-        });
+        return new Style({image:new CircleStyle({radius:active?11:3,fill:new Fill({color:active?(start?'#15803d':'#b91c1c'):'rgba(100,116,139,0.35)'}),stroke:new Stroke({color:active?'#fff':'rgba(100,116,139,0.35)',width:active?2:1})}),
+          text:active?new Text({text:start?'A':'B',font:'bold 12px sans-serif',fill:new Fill({color:'#fff'})}):undefined});
+      }}),
+      new VectorLayer({source:divergenceSegmentSource.current,zIndex:99,style:feature=>new Style({stroke:new Stroke({color:feature.get('candidate_id')===highlightedDivergenceRef.current?'#e11d48':'#a855f7',width:feature.get('candidate_id')===highlightedDivergenceRef.current?10:6})})}),
+      new VectorLayer({source:provisionalGapSource.current,zIndex:101,style:new Style({stroke:new Stroke({color:'#16a34a',width:9})})}),
+      new VectorLayer({source:osmConnectionSource.current,zIndex:102,style:new Style({stroke:new Stroke({color:'#f59e0b',width:3,lineDash:[5,4]})})}),
+      new VectorLayer({source:connectedProposalSource.current,zIndex:102,style:new Style({stroke:new Stroke({color:'#0891b2',width:5,lineDash:[6,3]})})}),
+      new VectorLayer({source:osmAnchorSource.current,zIndex:107,style:feature=>new Style({image:new CircleStyle({radius:10,fill:new Fill({color:anchorColor(String(feature.get('osm_way_id')??''),feature.get('existing_node_id')==null?null:String(feature.get('existing_node_id')))}),stroke:new Stroke({color:'#fff',width:2})})})}),
+      new VectorLayer({source:divergenceSource.current,zIndex:100,declutter:false,style:feature=>{
+        const role=String(feature.get('point_role')??'');
+        const selected=feature.get('candidate_id')===highlightedDivergenceRef.current;
+        const center=role==='centroid';
+        const radius=center?(selected?15:12):(selected?11:9);
+        const color=center?'#6d28d9':role==='entry'?'#15803d':'#b91c1c';
+        const label=center?'K':role==='entry'?'I':'U';
+        return new Style({zIndex:selected?20:center?10:5,image:new CircleStyle({radius,fill:new Fill({color}),stroke:new Stroke({color:'#ffffff',width:selected?4:3})}),text:new Text({text:label,font:`bold ${center?13:11}px sans-serif`,fill:new Fill({color:'#ffffff'}),stroke:new Stroke({color:'rgba(0,0,0,0.45)',width:1})})});
       }})
     ],overlays:[popup],view:new View({center:[1300000,8100000],zoom:5}),controls:defaultControls()});
     map.on('singleclick',event=>{
+      const corridor=map.forEachFeatureAtPixel(event.pixel,(feature,layer)=>layer?.getSource()===osmCandidateSource.current&&!feature.get('hidden_by_review')&&Number(feature.get('candidate_index'))>=0?Number(feature.get('candidate_index'))+1:undefined,{hitTolerance:6});
+      if(corridor&&areaClickRef.current(corridor-1))return;
       const hits: {feature: any; kind: 'stop'|'gkm'|'otp'}[]=[];
       map.forEachFeatureAtPixel(event.pixel,(feature,layer)=>{if(layer?.getSource()===stopSource.current)hits.push({feature,kind:'stop'});else if(layer?.getSource()===gkmSource.current)hits.push({feature,kind:'gkm'});else if(layer?.getSource()===otpSource.current)hits.push({feature,kind:'otp'});},{hitTolerance:8});
       const feature=hits[0]?.kind==='stop'?hits[0].feature:null;
       setInspected(hits[0]?.kind??null);
-      if(feature){setPointInfo({id:String(feature.get('stop_point_id')),role:feature.get('role')==='start'?'Startpunkt':'Slutpunkt',name:String(feature.get('stop_point_name')??''),stop_area_number:String(feature.get('stop_area_number')??''),designation:String(feature.get('designation')??''),source:String(feature.get('information_source')??'')});popup.setPosition(event.coordinate);}
+      if(feature){setPointInfo({id:String(feature.get('stop_point_id')),role:feature.get('role')==='start'?'Startpunkt A':'Slutpunkt B'});popup.setPosition(event.coordinate);}
       else{setPointInfo(null);popup.setPosition(undefined);}
     });
-    mapRef.current=map;return ()=>{map.setTarget(undefined);mapRef.current=null;};
+    map.on('moveend',()=>{
+      if(mapScopeRef.current===null)return;
+      try{localStorage.setItem('gkm-map-position-v1',JSON.stringify({center:map.getView().getCenter(),zoom:map.getView().getZoom()}));}catch(error){console.error('Kunde inte spara kartposition',error);}
+    });
+    mapRef.current=map;
+    const testTarget=mapNode.current;
+    if(import.meta.env.DEV&&import.meta.env.MODE==='e2e'&&testTarget){
+      Object.defineProperty(testTarget,'__e2ePixel',{value:(coordinate:number[])=>map.getPixelFromCoordinate(coordinate),configurable:true});
+      Object.defineProperty(testTarget,'__e2eDraft',{value:()=>{const geometry=osmDraftSource.current.getFeatures()[0]?.getGeometry();return geometry instanceof LineString?geometry.getCoordinates():[];},configurable:true});
+      Object.defineProperty(testTarget,'__e2eAnchors',{value:()=>osmAnchorSource.current.getFeatures().map(f=>({endpoint:Number(f.get('endpoint_index')),coordinate:[...f.getGeometry()!.getCoordinates()]})),configurable:true});
+    }
+    return ()=>{if(import.meta.env.DEV&&import.meta.env.MODE==='e2e'&&testTarget){Reflect.deleteProperty(testTarget,'__e2ePixel');Reflect.deleteProperty(testTarget,'__e2eAnchors');Reflect.deleteProperty(testTarget,'__e2eDraft');}map.setTarget(undefined);mapRef.current=null;};
   },[]);
   useEffect(()=>{
-    if(!data||!mapRef.current)return;
-    if(!selected){
-      for(const source of [gkmSource.current,otpSource.current,addSource.current,stopSource.current]){
-        source.clear();
+    setBulkDismissed([]);
+    areaAnalysisGuard.current.invalidate();
+    setOsmAnalysisBusy(false);
+    osmDraftSource.current.clear();
+    osmCandidateSource.current.clear();
+    setOsmCandidates([]);
+    setActiveOsmCandidate(null);
+    setDraftAreaCorridor(null);
+    draftAreaCorridorRef.current=null;
+    areaStorageRef.current=null;areaDraftsRef.current={};setMergedAway({});mergeHistoryRef.current=[];rejectedAreaAnchorsRef.current={};
+    connectedDraftCandidateRef.current=null;
+    setOsmAnalysisSummary('');
+    setOsmDraftCount(0);
+    setOsmEditMode('idle');
+    setOsmStatus('');
+  },[sidebarPerspective==='areas'?'area:'+stopAreaSelected:'route:'+selected]);
+  useEffect(()=>{
+    const map=mapRef.current;
+    if(!map)return;
+    osmDrawRef.current&&map.removeInteraction(osmDrawRef.current);
+    osmModifyRef.current&&map.removeInteraction(osmModifyRef.current);
+    osmSnapRef.current&&map.removeInteraction(osmSnapRef.current);
+    osmDrawRef.current=null;osmModifyRef.current=null;osmSnapRef.current=null;
+    if(osmEditMode==='draw'){
+      const interaction=new Draw({source:osmDraftSource.current,type:'LineString'});
+      interaction.on('drawstart',()=>{osmDraftSource.current.clear();setOsmDraftCount(0);});
+      interaction.on('drawend',()=>{setOsmDraftCount(1);setOsmStatus('Utkast skapat. Kontrollera och justera geometrin före export.');setOsmEditMode('idle');});
+      map.addInteraction(interaction);osmDrawRef.current=interaction;
+    }else if(osmEditMode==='modify'){
+      const interaction=new Modify({source:osmDraftSource.current});
+      interaction.on('modifyend',()=>{
+        const line=osmDraftSource.current.getFeatures()[0]?.getGeometry();
+        let invalidated=0;
+        if(draftAreaCorridorRef.current!==null&&line instanceof LineString){
+          const coords=line.getCoordinates();
+          for(const anchor of osmAnchorSource.current.getFeatures()){
+            const position=anchor.getGeometry()?.getCoordinates();
+            if(!position)continue;
+            const index=Number(anchor.get('endpoint_index'));
+            const target=index===0?coords[0]:index===1?coords[coords.length-1]:line.getClosestPoint(position);
+            if(Math.hypot(target[0]-position[0],target[1]-position[1])>0.000001){
+              if(anchor.get('osm_way_id'))invalidated++;
+              anchor.set('osm_way_id','');
+              anchor.set('existing_node_id',null);
+              anchor.set('suggested_way_id','');
+              anchor.getGeometry()?.setCoordinates(target);
+            }
+          }
+          setAnchorRevision(n=>n+1);
+        }
+        setOsmStatus(invalidated?invalidated+' OSM-anslutningar behöver granskas igen efter geometriredigering.':'Geometrin är justerad. Kontrollera anslutningarna före export.');
+      });
+      map.addInteraction(interaction);osmModifyRef.current=interaction;
+    }
+    if(osmEditMode!=='idle'){
+      const snapping=new Snap({source:osmDraftSource.current});
+      map.addInteraction(snapping);osmSnapRef.current=snapping;
+    }
+    return ()=>{
+      if(osmDrawRef.current===undefined)return;
+      if(osmDrawRef.current)map.removeInteraction(osmDrawRef.current);
+      if(osmModifyRef.current)map.removeInteraction(osmModifyRef.current);
+      if(osmSnapRef.current)map.removeInteraction(osmSnapRef.current);
+      osmDrawRef.current=null;osmModifyRef.current=null;osmSnapRef.current=null;
+    };
+  },[osmEditMode]);
+  const routeFiles=routeOsmFiles(data?.cases.find(c=>c.case_id===selected)?.stop_areas);
+  const routeFilesKey=routeFiles.join('|');
+  useEffect(()=>{
+    let cancelled=false;
+    osmWalkwaySource.current.clear();osmCrossingSource.current.clear();osmNodeSource.current.clear();
+    const areaFile=areaOsmFile(stopAreaSelected);
+    const files=sidebarPerspective==='areas'?(areaFile?[areaFile]:[]):routeFiles;
+    if(!files.length){setOsmWalkwayStatus('OSM-underlag saknas för snappning i detta ärende.');return;}
+    setOsmWalkwayStatus('Läser lokala OSM-gångvägar för snappning...');
+    loadOsmFiles(files).then(data=>{
+      if(cancelled)return;
+      let count=0;
+      for(const entry of data.features??[]){
+        const geometry=entry.geometry,properties=entry.properties??{};
+        if(geometry?.type!=='LineString'||!Array.isArray(geometry.coordinates)||geometry.coordinates.length<2)continue;
+
+        const line=new Feature(new LineString(geometry.coordinates.map(p=>fromLonLat(p))));
+        line.set('osm_way_id',String(properties.osm_id??''));
+        line.set('osm_node_ids',properties.osm_node_ids);
+        line.set('osm_review_tags',properties);
+        line.set('osm_highway',properties.highway);
+        line.set('osm_access',properties.access);
+        line.set('osm_foot',properties.foot);
+        line.set('osm_layer',properties.layer);
+        line.set('osm_bridge',properties.bridge);
+        line.set('osm_tunnel',properties.tunnel);
+        osmCrossingSource.current.addFeature(line);
+        if(properties.access==='private'||properties.access==='no'||properties.foot==='no'||properties.foot==='private')continue;
+        osmWalkwaySource.current.addFeature(line.clone());
+        count++;
       }
-      setPointInfo(null);
-      mapRef.current.getOverlays().item(0)?.setPosition(undefined);
+      const markers=osmNodeMarkers(osmWalkwaySource.current.getFeatures().map(f=>({wayId:String(f.get('osm_way_id')),coordinates:f.getGeometry()!.getCoordinates(),nodeIds:f.get('osm_node_ids')})));
+      osmNodeSource.current.addFeatures(markers.map(m=>new Feature({geometry:new Point(m.coordinates),osm_node_id:m.id,osm_way_ids:m.wayIds})));
+      setOsmWalkwayStatus(count?count+' OSM-gångvägar tillgängliga för snappning.':'Inga tillåtna OSM-gångvägar hittades.');
+    }).catch(error=>{if(!cancelled)setOsmWalkwayStatus('OSM-snappning otillgänglig: '+String(error));});
+    return()=>{cancelled=true;osmWalkwaySource.current.clear();osmCrossingSource.current.clear();osmNodeSource.current.clear();};
+  },[selected,highlightedDivergence,provisionalGaps,sidebarPerspective,stopAreaSelected,data,routeFilesKey]);
+  useEffect(()=>{osmNodeLayerRef.current?.setVisible(showOsmNodes||editingOsmAnchors);},[showOsmNodes,editingOsmAnchors]);
+  const analyzeSelectedOsm=async()=>{
+    const file=routeFiles;
+    if(!file.length){setOsmAnalysisSummary('Lokalt OSM-underlag saknas för detta ärende.');return;}
+    const gkm=gkmSource.current.getFeatures().filter(f=>String(f.get('case_id'))===selected).flatMap(f=>{
+      const geom=f.getGeometry();return geom instanceof LineString?[geom]:geom instanceof MultiLineString?geom.getLineStrings():[];
+    });
+    setOsmAnalysisBusy(true);setOsmAnalysisSummary('Analyserar GKM mot OSM...');
+    try{
+      const result=await findOsmCandidates(gkm,file);
+      osmCandidateSource.current.clear();
+      result.candidates.forEach((candidate,index)=>{const feature=new Feature(candidate.line.clone());feature.set('candidate_index',index);osmCandidateSource.current.addFeature(feature);});
+      setOsmCandidates(result.candidates);setActiveOsmCandidate(null);setOsmAnalysisSummary(result.summary);
+    }catch(e){osmCandidateSource.current.clear();setOsmCandidates([]);setOsmAnalysisSummary('Jämförelsen misslyckades: '+String(e));}
+    finally{setOsmAnalysisBusy(false);}
+  };
+  const analyzeStopAreaOsm=async()=>{
+    if(!data||!stopAreaSelected)return;
+    const areaCases=data.cases.filter(c=>c.stop_areas?.some(a=>a.gid===stopAreaSelected));
+    const areaIds=new Set(areaCases.map(c=>c.case_id));
+    const areaName=areaCases.flatMap(c=>c.stop_areas??[]).find(a=>a.gid===stopAreaSelected)?.name??'';
+    const file=areaOsmFile(stopAreaSelected);
+    if(!file){
+      setOsmAnalysisSummary('OSM-underlag saknas för valt hållplatsområde.');
       return;
     }
+    const format=new GeoJSON();
+    const routes=format.readFeatures(data.gkm,{dataProjection:'EPSG:4326',featureProjection:'EPSG:3857'})
+      .filter(f=>areaIds.has(String(f.get('case_id'))))
+      .flatMap(f=>{const geom=f.getGeometry();const caseId=String(f.get('case_id'));return (geom instanceof LineString?[geom]:geom instanceof MultiLineString?geom.getLineStrings():[]).map(line=>({caseId,line}));});
+    const lines=routes.map(r=>r.line);
+    const network=buildAreaNetwork(routes);
+    const request=areaAnalysisGuard.current.begin();
+    setOsmAnalysisBusy(true);setOsmAnalysisSummary('Analyserar '+areaCases.length+' förbindelser gemensamt mot OSM...');
+    try{
+      const result=await findOsmCandidates(network.edges.map(edge=>edge.line),file);
+      if(!areaAnalysisGuard.current.isCurrent(request))return;
+      // Split raw candidate paths into short pieces. Match each piece by its
+      // midpoint and unoriented direction, not by entire candidate endpoints.
+      // Retain the original GKM coordinates for every retained piece.
+      const seen=new Map<string,number>();
+      const candidates:OsmCandidate[]=[];
+      let duplicatePieces=0;
+      for(const candidate of result.candidates){
+        const line=candidate.line;
+        const length=line.getLength();
+        const pieces=Math.max(1,Math.ceil(length/2));
+        let run:number[][]=[];
+        const flush=()=>{
+          if(run.length<2){run=[];return;}
+          const segment=new LineString(run);
+          if(segment.getLength()>0)candidates.push({...candidate,line:segment,length:segment.getLength()});
+          run=[];
+        };
+        for(let i=0;i<pieces;i++){
+          const start=line.getCoordinateAt(i/pieces);
+          const end=line.getCoordinateAt((i+1)/pieces);
+          const mid=[(start[0]+end[0])/2,(start[1]+end[1])/2];
+          const angle=Math.atan2(end[1]-start[1],end[0]-start[0]);
+          const orientation=((angle%Math.PI)+Math.PI)%Math.PI;
+          const key=[Math.round(mid[0]/2),Math.round(mid[1]/2),Math.round(orientation/(Math.PI/12))].join(':');
+          if(seen.has(key)){duplicatePieces++;flush();continue;}
+          seen.set(key,1);
+          if(!run.length)run.push(start);
+          run.push(end);
+        }
+        flush();
+      }
+      const mergedCandidates=buildCandidateCorridors(candidates);
+      osmCandidateSource.current.clear();
+      mergedCandidates.forEach((candidate,index)=>{const feature=new Feature(candidate.line.clone());feature.set('candidate_index',index);osmCandidateSource.current.addFeature(feature);});
+      setBulkDismissed([]);setAreaCorridorDecisions({});setShowRejectedCorridors(false);setDraftAreaCorridor(null);draftAreaCorridorRef.current=null;areaStorageRef.current=null;areaDraftsRef.current={};setMergedAway({});mergeHistoryRef.current=[];rejectedAreaAnchorsRef.current={};
+      const signature=JSON.stringify(mergedCandidates.map(c=>c.line.getCoordinates()));
+      areaStorageRef.current={area:stopAreaSelected,signature};
+      setOsmQueue(q=>invalidateAreaApprovals(q,stopAreaSelected,i=>i.signature!==signature));
+      try{
+        const saved=readAreaReview(localStorage,stopAreaSelected,signature);
+        if(saved){
+          areaDraftsRef.current=saved.drafts;
+          rejectedAreaAnchorsRef.current=saved.rejected;
+          mergeHistoryRef.current=saved.history;
+          setMergedAway(saved.hidden);
+          setAreaCorridorDecisions(saved.decisions);
+        }
+      }catch(error){setOsmStatus('Kunde inte läsa sparad områdesgranskning: '+String(error));areaStorageRef.current=null;}
+      setOsmCandidates(mergedCandidates);setActiveOsmCandidate(!restoredAnalysisRef.current&&Number.isInteger(initialWorkspace.corridor)&&mergedCandidates[initialWorkspace.corridor]?initialWorkspace.corridor:null);restoredAnalysisRef.current=true;
+      setOsmAnalysisSummary((areaName||stopAreaSelected)+': '+areaCases.length+' förbindelser i området. Analysen körd på '+network.edges.length+' unika GKM-kanter. GKM-nät: '+network.edges.length+' unika originalkanter av '+network.inputEdges+' förekomster, '+network.sharedEdges+' kanter delas av flera förbindelser. '+result.candidates.length+' råkandidater, '+duplicatePieces+' överlappande delbitar bortsorterade, '+candidates.length+' fragment efter första filtreringen, '+mergedCandidates.length+' representativa turkosa korridorlinjer efter geometrisk gruppering. Detta är en preliminär geometrisk gruppering, inte verifierade unika OSM-ändringsförslag. Korsningar, närliggande parallella vägar och nätverkstopologi behöver fortfarande granskas.');
+    }catch(e){if(areaAnalysisGuard.current.isCurrent(request)){osmCandidateSource.current.clear();setOsmCandidates([]);setOsmAnalysisSummary('Områdesanalysen misslyckades: '+String(e));}}
+    finally{if(areaAnalysisGuard.current.isCurrent(request))setOsmAnalysisBusy(false);}
+  };
+  useEffect(()=>{
+    let cancelled=false;
+    divergenceSource.current.clear();
+    divergenceSegmentSource.current.clear();
+    provisionalGapSource.current.clear();
+    osmConnectionSource.current.clear();
+    setSelectedDivergences([]);
+    setHighlightedDivergence(null);
+    const c=data?.cases.find(item=>item.case_id===selected);
+    if(!c||!divergenceData||!showDivergences)return;
+    const run=async()=>{
+      const ids=[String(c.start_gid).trim(),String(c.end_gid).trim()].sort();
+      const bytes=new TextEncoder().encode(ids.join('|'));
+      const hash=await crypto.subtle.digest('SHA-1',bytes);
+      const pairId=Array.from(new Uint8Array(hash)).map(b=>b.toString(16).padStart(2,'0')).join('').slice(0,20);
+      if(cancelled)return;
+      const matching=divergenceData.features.filter(f=>{
+        const props=f.properties;
+        return Array.isArray(props?.affected_pair_ids)&&props.affected_pair_ids.includes(pairId);
+      });
+      const format=new GeoJSON();
+      divergenceSource.current.addFeatures(format.readFeatures({type:'FeatureCollection',features:matching},{dataProjection:'EPSG:4326',featureProjection:'EPSG:3857'}));
+      if(divergenceSegments){
+        const candidateIds=new Set(matching.map(f=>String(f.properties?.candidate_id??'')));
+        const segments=divergenceSegments.features.filter(f=>candidateIds.has(String(f.properties?.candidate_id??'')));
+        divergenceSegmentSource.current.addFeatures(format.readFeatures({type:'FeatureCollection',features:segments},{dataProjection:'EPSG:4326',featureProjection:'EPSG:3857'}));
+      }
+      if(provisionalGaps){const candidateIds=new Set(matching.map(f=>String(f.properties?.candidate_id??'')));const gaps=provisionalGaps.features.filter(f=>candidateIds.has(String(f.properties?.candidate_id??'')));provisionalGapSource.current.addFeatures(format.readFeatures({type:'FeatureCollection',features:gaps},{dataProjection:'EPSG:4326',featureProjection:'EPSG:3857'}));}
+       const unique=new globalThis.Map<string,{id:string;affectedPairs:number;segmentInstances:number;medianLength:number|null;maxDistance:number|null}>();
+      for(const f of matching){const p=f.properties??{};const id=String(p.candidate_id??'');if(!id||unique.has(id))continue;unique.set(id,{id,affectedPairs:Number(p.affected_unordered_pairs??0),segmentInstances:Number(p.segment_instances??0),medianLength:typeof p.median_segment_length_m==='number'?p.median_segment_length_m:null,maxDistance:typeof p.max_gkm_to_otp_distance_m==='number'?p.max_gkm_to_otp_distance_m:null});}
+      setSelectedDivergences([...unique.values()]);
+    };
+    run().catch(e=>{if(!cancelled)setDivergenceError('Kopplingen misslyckades: '+String(e));});
+    return()=>{cancelled=true;};
+  },[data,selected,divergenceData,divergenceSegments,provisionalGaps,showDivergences]);
+  useEffect(()=>{if(sidebarPerspective==='areas'&&stopAreaSelected)return;osmAnchorSource.current.clear();if(!provisionalGaps||!highlightedDivergence){setEditingOsmAnchors(false);return;}const gap=provisionalGaps.features.find(f=>f.properties?.candidate_id===highlightedDivergence);const checks=gap?.properties?.endpoint_checks;if(!Array.isArray(checks))return;checks.slice(0,2).forEach((raw,index)=>{if(!raw||typeof raw!=='object')return;const check=raw as Record<string,unknown>;const coords=check.nearest_way_point;const endpointCoords=(gap?.geometry as {coordinates?:number[][]}|undefined)?.coordinates;const fallback=endpointCoords?.[index===0?0:endpointCoords.length-1];const valid=Array.isArray(coords)&&coords.length>=2&&coords.every(v=>typeof v==='number');const position=valid?coords:fallback;if(!position||position.length<2)return;const anchor=new Feature(new Point(fromLonLat(position as number[])));anchor.set('endpoint_index',index);anchor.set('osm_way_id',String(check.nearest_walkable_osm_way_id??''));anchor.set('existing_node_id',null);osmAnchorSource.current.addFeature(anchor);});setAnchorRevision(n=>n+1);},[provisionalGaps,highlightedDivergence,sidebarPerspective,stopAreaSelected]);
+  useEffect(()=>{
+    const map=mapRef.current;
+    if(!map||!editingOsmAnchors||!osmWalkwayStatus.includes('tillgängliga för snappning'))return;
+    const original=new Map<Feature<Point>,number[]>();
+    const interaction=new Modify({source:osmAnchorSource.current});
+    interaction.on('modifystart',event=>{
+      original.clear();
+      event.features.forEach(feature=>{
+        const point=feature as Feature<Point>;
+        const position=point.getGeometry()?.getCoordinates();
+        if(position)original.set(point,[...position]);
+      });
+    });
+    interaction.on('modifyend',event=>{
+      let accepted=0,rejected=0;
+      event.features.forEach(feature=>{
+        const point=feature as Feature<Point>;
+        const position=point.getGeometry()?.getCoordinates();
+        if(!position)return;
+        let nearest:{coordinates:number[];distance:number;way:string;node:string|null}|null=null;
+        for(const way of osmWalkwaySource.current.getFeatures()){
+          const line=way.getGeometry();
+          if(!line)continue;
+          const coordinates=line.getClosestPoint(position);
+          const distance=Math.hypot(coordinates[0]-position[0],coordinates[1]-position[1]);
+          if(nearest&&distance>=nearest.distance)continue;
+          const vertices=line.getCoordinates();
+          const ids=way.get('osm_node_ids') as unknown;
+          let node:string|null=null;
+          if(Array.isArray(ids)&&ids.length===vertices.length){
+            const index=vertices.findIndex(vertex=>Math.hypot(vertex[0]-coordinates[0],vertex[1]-coordinates[1])<0.15);
+            if(index>=0&&typeof ids[index]==='number')node=String(ids[index]);
+          }
+          nearest={coordinates,distance,way:String(way.get('osm_way_id')??''),node};
+        }
+        const preferredNode=nearestOsmNode(position,osmNodeSource.current.getFeatures().map(f=>({id:String(f.get('osm_node_id')),coordinates:f.getGeometry()!.getCoordinates(),wayIds:f.get('osm_way_ids') as string[]})),map.getView().getResolution()??0);
+        if(preferredNode){
+          const previousWay=String(point.get('osm_way_id')??'');
+          const way=preferredNode.wayIds.includes(previousWay)?previousWay:nearest&&preferredNode.wayIds.includes(nearest.way)?nearest.way:preferredNode.wayIds[0];
+          nearest={coordinates:preferredNode.coordinates,distance:Math.hypot(preferredNode.coordinates[0]-position[0],preferredNode.coordinates[1]-position[1]),way,node:preferredNode.id};
+        }
+        if(nearest&&nearest.distance<=12){
+          point.getGeometry()?.setCoordinates(nearest.coordinates);
+          point.set('osm_way_id',nearest.way);
+          point.set('existing_node_id',nearest.node);
+          // Keep the editable OSM proposal attached to its moved area endpoints.
+          if(sidebarPerspective==='areas'&&stopAreaSelected){
+            const draft=osmDraftSource.current.getFeatures()[0]?.getGeometry();
+            const endpointIndex=point.get('endpoint_index');
+            if(draft instanceof LineString&&(endpointIndex===0||endpointIndex===1)){
+              const coordinates=draft.getCoordinates();
+              coordinates[endpointIndex===0?0:coordinates.length-1]=[...nearest.coordinates];
+              draft.setCoordinates(coordinates);
+            }else if(draft instanceof LineString&&Number(endpointIndex)>1){
+              const coordinates=draft.getCoordinates();
+              const old=original.get(point)??position;
+              let best=Infinity,segment=1,fraction=0;
+              for(let i=1;i<coordinates.length;i++){
+                const a=coordinates[i-1],b=coordinates[i],dx=b[0]-a[0],dy=b[1]-a[1];
+                const len=dx*dx+dy*dy;
+                if(!len)continue;
+                const t=Math.max(0,Math.min(1,((old[0]-a[0])*dx+(old[1]-a[1])*dy)/len));
+                const dist=Math.hypot(old[0]-a[0]-t*dx,old[1]-a[1]-t*dy);
+                if(dist<best){best=dist;segment=i;fraction=t;}
+              }
+              if(fraction<0.000001&&segment>1)coordinates[segment-1]=[...nearest.coordinates];
+              else if(fraction>0.999999&&segment<coordinates.length-1)coordinates[segment]=[...nearest.coordinates];
+              else coordinates.splice(segment,0,[...nearest.coordinates]);
+              draft.setCoordinates(coordinates);
+            }
+          }
+          accepted++;
+        }else{
+          const previous=original.get(point);
+          if(previous)point.getGeometry()?.setCoordinates(previous);
+          rejected++;
+        }
+      });
+      setAnchorRevision(n=>n+1);
+      setOsmStatus(rejected?'Punkt utanför tillåten OSM-gångväg återställd. '+accepted+' anslutningar uppdaterade.':accepted+' anslutning(ar) snappade till OSM-gångväg.');
+    });
+    const removeInternalAnchor=(event:import('ol/MapBrowserEvent').default)=>{
+      if(sidebarPerspective!=='areas')return;
+      const index=draftAreaCorridorRef.current;
+      if(index===null)return;
+      const anchor=osmAnchorSource.current.getFeatures().find(f=>Number(f.get('endpoint_index'))>1&&Math.hypot(...(()=>{const p=map.getPixelFromCoordinate(f.getGeometry()!.getCoordinates());return [p[0]-event.pixel[0],p[1]-event.pixel[1]];})())<=12);
+      if(!anchor)return;
+      if(!event.originalEvent.altKey){
+        const position=anchor.getGeometry()!.getCoordinates();
+        const suggested=String(anchor.get('suggested_way_id')??'');
+        const way=osmCrossingSource.current.getFeatures().find(f=>String(f.get('osm_way_id'))===suggested&&getDistance(toLonLat(f.getGeometry()!.getClosestPoint(position)),toLonLat(position))<0.15);
+        if(!way)return;
+        if(!osmWalkwaySource.current.getFeatures().some(f=>String(f.get('osm_way_id'))===suggested)&&!window.confirm('Bekräfta att gångpassage över denna väg är möjlig och säker. Vägens åtkomsttaggar ändras inte.'))return;
+        const vertices=way.getGeometry()!.getCoordinates();
+        const ids=way.get('osm_node_ids');
+        const vertex=vertices.findIndex(p=>Math.hypot(p[0]-position[0],p[1]-position[1])<0.000001);
+        anchor.set('osm_way_id',suggested);
+        anchor.set('existing_node_id',vertex>=0&&Array.isArray(ids)&&ids[vertex]!=null?String(ids[vertex]):null);
+        setAnchorRevision(n=>n+1);
+        setOsmStatus('Intern anslutning bekräftad för OSM-way '+suggested+'.');
+        return;
+      }
+      (rejectedAreaAnchorsRef.current[index]??=[]).push([...anchor.getGeometry()!.getCoordinates()]);
+      osmAnchorSource.current.removeFeature(anchor);
+      setAnchorRevision(n=>n+1);
+      setOsmStatus('Intern anslutningspunkt avfärdad.');
+    };
+    map.on('singleclick',removeInternalAnchor);
+    map.addInteraction(interaction);osmAnchorModifyRef.current=interaction;
+    // Snap is added after Modify so it receives pointer events first in OpenLayers.
+    const snapping=new Snap({source:osmWalkwaySource.current,pixelTolerance:12});
+    map.addInteraction(snapping);osmAnchorSnapRef.current=snapping;
+    return()=>{
+      map.un('singleclick',removeInternalAnchor);
+      map.removeInteraction(snapping);map.removeInteraction(interaction);
+      if(osmAnchorModifyRef.current===interaction)osmAnchorModifyRef.current=null;
+      if(osmAnchorSnapRef.current===snapping)osmAnchorSnapRef.current=null;
+    };
+  },[editingOsmAnchors,osmWalkwayStatus,sidebarPerspective,stopAreaSelected]);
+  // The green GKM segment remains untouched. The connected proposal is a separate geometry.
+  const connectedProposal = useMemo(()=>{
+    if(!provisionalGaps||!highlightedDivergence)return null;
+    const gap=provisionalGaps.features.find(f=>f.properties?.candidate_id===highlightedDivergence);
+    const geometry=gap?.geometry as {type?:string;coordinates?:number[][]}|undefined;
+    if(geometry?.type!=='LineString'||!geometry.coordinates?.length)return null;
+    const coordinates=geometry.coordinates.map(point=>fromLonLat(point));
+    const anchors=osmAnchorSource.current.getFeatures();
+    const start=anchors.find(f=>f.get('endpoint_index')===0)?.getGeometry()?.getCoordinates();
+    const finish=anchors.find(f=>f.get('endpoint_index')===1)?.getGeometry()?.getCoordinates();
+    if(start)coordinates.unshift([...start]);
+    if(finish)coordinates.push([...finish]);
+    return new LineString(coordinates);
+  },[provisionalGaps,highlightedDivergence,anchorRevision]);
+  useEffect(()=>{
+    connectedProposalSource.current.clear();
+    osmConnectionSource.current.clear();
+    if(!connectedProposal)return;
+    if(showOsmConnections&&connectedDraftCandidateRef.current!==highlightedDivergence)connectedProposalSource.current.addFeature(new Feature(connectedProposal.clone()));
+    if(connectedDraftCandidateRef.current===highlightedDivergence&&osmDraftSource.current.getFeatures().length){
+      osmDraftSource.current.getFeatures()[0].setGeometry(connectedProposal.clone());
+    }
+  },[connectedProposal,highlightedDivergence,showOsmConnections]);
+  useEffect(()=>{
+    const source=osmAnchorSource.current;
+    const onChange=()=>setAnchorRevision(n=>n+1);
+    source.on('changefeature',onChange);
+    return()=>{source.un('changefeature',onChange);};
+  },[]);
+  useEffect(()=>{osmCandidateSource.current.changed();},[activeOsmCandidate]);
+  useEffect(()=>{
+    osmCandidateSource.current.getFeatures().forEach(feature=>{
+      const index=Number(feature.get('candidate_index'));
+      feature.set('hidden_by_review',mergedAway[index]!==undefined||(areaCorridorDecisions[index]==='reject'&&!showRejectedCorridors));
+    });
+  },[areaCorridorDecisions,showRejectedCorridors,osmCandidates,mergedAway]);
+  const updateAreaCorridorDecision=(index:number,decision:'keep'|'reject'|null)=>{
+    setBulkDismissed(previous=>previous.filter(i=>i!==index));
+    if(decision==='reject')setOsmQueue(q=>invalidateAreaApprovals(q,stopAreaSelected,i=>i.corridor===index));
+    setAreaCorridorDecisions(previous=>{
+      const next={...previous};
+      if(decision===null)delete next[index];else next[index]=decision;
+      return next;
+    });
+  };
+  const bulkIndices=osmCandidates.map((_,i)=>i).filter(i=>mergedAway[i]===undefined);
+  const bulkPending=bulkIndices.filter(i=>!areaCorridorDecisions[i]);
+  const dismissRemaining=()=>{
+    if(!bulkIndices.some(i=>areaCorridorDecisions[i]==='keep')||!bulkPending.length)return;
+    const affected=new Set(bulkPending);
+    setAreaCorridorDecisions(dismissOtherCorridors(bulkIndices,areaCorridorDecisions));
+    setBulkDismissed(bulkPending);
+    setOsmQueue(q=>invalidateAreaApprovals(q,stopAreaSelected,i=>affected.has(i.corridor)));
+    if(activeOsmCandidate!==null&&affected.has(activeOsmCandidate))setActiveOsmCandidate(null);
+  };
+  const undoBulkDismiss=()=>{
+    setAreaCorridorDecisions(previous=>{
+      const next={...previous};
+      for(const i of bulkDismissed)if(next[i]==='reject')delete next[i];
+      return next;
+    });
+    setBulkDismissed([]);
+  };
+  useEffect(()=>{divergenceSource.current.changed();divergenceSegmentSource.current.changed();},[highlightedDivergence]);
+  const useCandidateAsDraft=(candidate:OsmCandidate,index:number)=>{
+    const previousIndex=draftAreaCorridorRef.current;
+    if(previousIndex!==null){
+      const previousLine=osmDraftSource.current.getFeatures()[0]?.getGeometry();
+      if(previousLine instanceof LineString){
+        areaDraftsRef.current[previousIndex]={
+          ...corridorTags(areaDraftsRef.current[previousIndex]),
+          coordinates:previousLine.getCoordinates().map(point=>[...point]),
+          anchors:osmAnchorSource.current.getFeatures().map(anchor=>({
+            coordinates:[...(anchor.getGeometry()?.getCoordinates()??[])],
+            endpoint:Number(anchor.get('endpoint_index')),
+            wayId:String(anchor.get('osm_way_id')??''),
+            nodeId:anchor.get('existing_node_id')==null?null:String(anchor.get('existing_node_id')),suggestedWayId:String(anchor.get('suggested_way_id')??'')
+          }))
+        };
+      }
+    }
+    connectedDraftCandidateRef.current=null;
+    setEditingOsmAnchors(false);
+    osmAnchorSource.current.clear();
+    setActiveOsmCandidate(index);
+    setDraftAreaCorridor(index);
+    draftAreaCorridorRef.current=index;
+    const saved=areaDraftsRef.current[index];
+    osmDraftSource.current.clear();
+    const original=candidate.line.getCoordinates();
+    // Simplify in a local metric projection approximation, preserving endpoints.
+    const latitude=toLonLat(original[Math.floor(original.length/2)])[1];
+    const tolerance=0.5/Math.max(0.01,Math.cos(latitude*Math.PI/180));
+    const simplified=new LineString(original).simplify(tolerance);
+    osmDraftSource.current.addFeature(new Feature<LineString>(saved?new LineString(saved.coordinates):simplified instanceof LineString?simplified:new LineString(original)));
+    const coords=osmDraftSource.current.getFeatures()[0].getGeometry()!.getCoordinates();
+    const anchors=saved?.anchors.length?saved.anchors:[
+      {coordinates:[...coords[0]],endpoint:0,wayId:'',nodeId:null},
+      {coordinates:[...coords[coords.length-1]],endpoint:1,wayId:'',nodeId:null}
+    ];
+    anchors.forEach(item=>{
+      const anchor=new Feature(new Point([...item.coordinates]));
+      anchor.set('area_anchor',true);
+      anchor.set('endpoint_index',item.endpoint);
+      anchor.set('osm_way_id',item.wayId);
+      anchor.set('existing_node_id',item.nodeId);
+      anchor.set('suggested_way_id','suggestedWayId' in item?item.suggestedWayId??'':'');
+      osmAnchorSource.current.addFeature(anchor);
+    });
+    setAnchorRevision(n=>n+1);
+    setOsmDraftCount(1);setOsmEditMode('idle');
+    setOsmStatus(saved?'Sparat utkast och anslutningspunkter för korridor '+(index+1)+' återställda.':'Utkast och orange anslutningspunkter skapade för korridor '+(index+1)+'. Anslutningarna måste verifieras.');
+  };
+  const [mergeCorridor,setMergeCorridor]=useState<number|null>(null);
+  const [areaAction,setAreaAction]=useState<'review'|'merge'|'edit'|'anchors'>('review');
+  const areaClickRef=useRef<(index:number)=>boolean>(()=>false);
+  const mergeHighlightRef=useRef<number|null>(null);
+  mergeHighlightRef.current=areaAction==='merge'?mergeCorridor:null;
+  areaClickRef.current=(index)=>{if(sidebarPerspective!=='areas'||osmEditMode!=='idle'||editingOsmAnchors||index<0||!osmCandidates[index])return false;if(areaAction==='merge'&&activeOsmCandidate!==null){if(index!==activeOsmCandidate){setMergeCorridor(index);setMergedCorridor(null);setOsmStatus('');}}else{setActiveOsmCandidate(index);setAreaAction('review');setOsmStatus('');}setTab('osm');return true;};
+  useEffect(()=>{osmCandidateSource.current.changed();},[mergeCorridor,areaAction]);
+  const [mergedCorridor,setMergedCorridor]=useState<{first:number;second:number;coordinates:number[][]}|null>(null);
+  useEffect(()=>{setMergeCorridor(null);setMergedCorridor(null);setAreaAction('review');},[osmCandidates,stopAreaSelected]);
+  const previewCorridorMerge=()=>{
+    if(activeOsmCandidate===null||mergeCorridor===null||activeOsmCandidate===mergeCorridor)return;
+    const first=activeOsmCandidate,second=mergeCorridor;
+    const coords=(index:number)=>{
+      const live=draftAreaCorridorRef.current===index?osmDraftSource.current.getFeatures()[0]?.getGeometry():null;
+      return (live?.getCoordinates()??areaDraftsRef.current[index]?.coordinates??osmCandidates[index].line.getCoordinates()).map(p=>[...p]);
+    };
+    const a=coords(first),b=coords(second);
+    const {gap,coordinates}=previewMerge(a,b);
+    if(!coordinates){setMergedCorridor(null);setOsmStatus('Avstånd mellan närmaste ändpunkter: '+gap.toFixed(1)+' m. Justera geometrin till högst 5 m avstånd.');return;}
+    setMergedCorridor({first,second,coordinates});
+    setOsmStatus('Förhandsvisning av sammanfogade korridorer '+(first+1)+' och '+(second+1)+'. Tillkommande anslutningssträcka: '+gap.toFixed(2)+' m. Originalutkasten är oförändrade.');
+  };
+  useEffect(()=>{
+    if(!mergedCorridor)return;
+    const feature=new Feature(new LineString(mergedCorridor.coordinates));
+    feature.set('candidate_index',-1);
+    osmCandidateSource.current.addFeature(feature);
+    return()=>{osmCandidateSource.current.removeFeature(feature);};
+  },[mergedCorridor]);
+  const mergeHistoryRef=useRef<MergeSnapshot[]>([]);
+  const undoCorridorMerge=()=>{
+    const snapshot=undoMerge(mergeHistoryRef.current);
+    if(!snapshot)return;
+    setOsmQueue(q=>invalidateAreaApprovals(q,stopAreaSelected,()=>true));
+    draftAreaCorridorRef.current=null;
+    areaDraftsRef.current=snapshot.drafts;
+    rejectedAreaAnchorsRef.current=snapshot.rejected;
+    setMergedAway(snapshot.hidden);
+    setAreaCorridorDecisions(snapshot.decisions);
+    useCandidateAsDraft(osmCandidates[snapshot.first],snapshot.first);
+    setAreaAction('review');setMergedCorridor(null);setMergeCorridor(null);
+    setDraftGeometryRevision(n=>n+1);
+    setOsmStatus('Senaste sammanfogningen ångrad. Tidigare korridorer återställda.');
+  };
+  const confirmCorridorMerge=()=>{
+    if(!mergedCorridor)return;
+    const {first,second,coordinates}=mergedCorridor;
+    setOsmQueue(q=>invalidateAreaApprovals(q,stopAreaSelected,i=>i.corridor===first||i.corridor===second));
+    const readAnchors=(index:number)=>draftAreaCorridorRef.current===index?osmAnchorSource.current.getFeatures().map(f=>({coordinates:[...f.getGeometry()!.getCoordinates()],endpoint:Number(f.get('endpoint_index')),wayId:String(f.get('osm_way_id')??''),suggestedWayId:String(f.get('suggested_way_id')??''),nodeId:f.get('existing_node_id')==null?null:String(f.get('existing_node_id'))})):areaDraftsRef.current[index]?.anchors??[];
+    const liveIndex=draftAreaCorridorRef.current;
+    const liveLine=osmDraftSource.current.getFeatures()[0]?.getGeometry();
+    if(liveIndex!==null&&liveLine)areaDraftsRef.current[liveIndex]={...corridorTags(areaDraftsRef.current[liveIndex]),coordinates:liveLine.getCoordinates().map(p=>[...p]),anchors:readAnchors(liveIndex)};
+    mergeHistoryRef.current.push(captureMergeSnapshot(first,second,{drafts:areaDraftsRef.current,decisions:areaCorridorDecisions,hidden:mergedAway,rejected:rejectedAreaAnchorsRef.current}));
+    const previous=[...readAnchors(first),...readAnchors(second)];
+    const anchors=mergeAnchors(coordinates,previous);
+    draftAreaCorridorRef.current=null;
+    areaDraftsRef.current[first]={...corridorTags(areaDraftsRef.current[first]),coordinates,anchors};
+    setMergedAway(old=>({...old,[second]:first}));
+    setAreaCorridorDecisions(old=>mergedDecisions(old,first,second));
+    useCandidateAsDraft(osmCandidates[first],first);
+    setMergedCorridor(null);setMergeCorridor(null);setAreaAction('review');
+    setOsmStatus('Korridor '+(first+1)+' och '+(second+1)+' sammanfogade. Granska anslutningarna före godkännande.');
+    setDraftGeometryRevision(n=>n+1);
+  };
+  const [draftGeometryRevision,setDraftGeometryRevision]=useState(0);
+  useEffect(()=>{
+    const storage=areaStorageRef.current;
+    if(!storage||storage.area!==stopAreaSelected||sidebarPerspective!=='areas'||!osmCandidates.length)return;
+    const index=draftAreaCorridorRef.current;
+    const line=osmDraftSource.current.getFeatures()[0]?.getGeometry();
+    if(index!==null&&line instanceof LineString){
+      areaDraftsRef.current[index]={...corridorTags(areaDraftsRef.current[index]),coordinates:line.getCoordinates().map(p=>[...p]),anchors:osmAnchorSource.current.getFeatures().map(f=>({coordinates:[...f.getGeometry()!.getCoordinates()],endpoint:Number(f.get('endpoint_index')),wayId:String(f.get('osm_way_id')??''),nodeId:f.get('existing_node_id')==null?null:String(f.get('existing_node_id')),suggestedWayId:String(f.get('suggested_way_id')??'')}))};
+    }
+    const drafts=Object.entries(areaDraftsRef.current).map(([key,d])=>({identity:{...storage,corridor:Number(key)},draft:{coordinates:d.coordinates,anchors:d.anchors.map(a=>({endpoint:a.endpoint,wayId:a.wayId,position:a.coordinates}))}}));
+    setOsmQueue(q=>drafts.reduce((next,{identity,draft})=>invalidateChangedGeometry(next,identity,draft),q));
+    try{saveAreaReview(localStorage,storage.area,{signature:storage.signature,drafts:areaDraftsRef.current,rejected:rejectedAreaAnchorsRef.current,history:mergeHistoryRef.current,hidden:mergedAway,decisions:areaCorridorDecisions});}
+    catch(error){setOsmStatus('Områdesgranskningen kunde inte sparas lokalt: '+String(error));}
+  },[draftGeometryRevision,anchorRevision,draftAreaCorridor,osmCandidates,sidebarPerspective,stopAreaSelected,mergedAway,areaCorridorDecisions,areaTagRevision]);
+
+  useEffect(()=>{
+    if(sidebarPerspective!=='areas')return;
+    for(const feature of osmCandidateSource.current.getFeatures()){
+      const index=Number(feature.get('candidate_index'));
+      if(index<0||!osmCandidates[index])continue;
+      const live=draftAreaCorridorRef.current===index?osmDraftSource.current.getFeatures()[0]?.getGeometry():null;
+      const saved=areaDraftsRef.current[index];
+      const coords=live?.getCoordinates()??saved?.coordinates??osmCandidates[index].line.getCoordinates();
+      const geometry=feature.getGeometry();
+      if(geometry instanceof LineString)geometry.setCoordinates(coords);
+    }
+  },[draftGeometryRevision,draftAreaCorridor,osmCandidates,sidebarPerspective]);
+  useEffect(()=>{const source=osmDraftSource.current;const changed=()=>setDraftGeometryRevision(n=>n+1);source.on('changefeature',changed);return()=>{source.un('changefeature',changed);};},[]);
+  const areaEditedLength=(index:number)=>{const live=draftAreaCorridorRef.current===index?osmDraftSource.current.getFeatures()[0]?.getGeometry():null;const saved=areaDraftsRef.current[index];const line=live??(saved?new LineString(saved.coordinates):null);return line?getGeographicLength(line,{projection:'EPSG:3857'}):null;};
+  const updateCorridorTags=(index:number,patch:Partial<ReturnType<typeof corridorTags>>)=>{
+    const storage=areaStorageRef.current;
+    const draft=areaDraftsRef.current[index];
+    if(!storage||storage.area!==stopAreaSelected||!draft)return;
+    const tags={...corridorTags(draft),...patch};
+    areaDraftsRef.current[index]={...draft,...tags};
+    setOsmQueue(q=>invalidateChangedTags(q,{...storage,corridor:index},tags));
+    setAreaTagRevision(n=>n+1);
+  };
+  const validateAreaTopology=(approve=false)=>{
+    if(activeOsmCandidate===null||draftAreaCorridorRef.current!==activeOsmCandidate){setOsmStatus('Öppna korridorens redigerbara utkast först.');return;}
+    const line=osmDraftSource.current.getFeatures()[0]?.getGeometry();
+    if(!(line instanceof LineString)){setOsmStatus('Korridoren saknar giltig geometri.');return;}
+    const coords=line.getCoordinates();
+    const anchors=osmAnchorSource.current.getFeatures();
+    const errors=topologyErrors(line,anchors.map(anchor=>({endpoint:Number(anchor.get('endpoint_index')),position:anchor.getGeometry()?.getCoordinates(),wayId:String(anchor.get('osm_way_id')??'')})),(index,wayId)=>{
+      const way=(index<2?osmWalkwaySource:osmCrossingSource).current.getFeatures().find(f=>String(f.get('osm_way_id'))===wayId);
+      return way?{geometry:way.getGeometry(),ids:way.get('osm_node_ids')}:undefined;
+    });
+    if(approve&&!errors.length){
+      if(!window.confirm('Spara en godkänd ögonblicksbild av korridoren i granskningskön?'))return;
+      const storage=areaStorageRef.current;
+      if(!storage||storage.area!==stopAreaSelected){setOsmStatus('Godkännande stoppat: kandidatunderlaget saknar giltig granskningsidentitet.');return;}
+      const identity={area:storage.area,signature:storage.signature,corridor:activeOsmCandidate};
+      const entry={note:'Områdeskorridor '+(activeOsmCandidate+1),updatedAt:new Date().toISOString(),coordinates:coords.map(p=>[...p]),...corridorTags(areaDraftsRef.current[activeOsmCandidate]),anchors:anchors.map(f=>({endpoint:Number(f.get('endpoint_index')),wayId:String(f.get('osm_way_id')),position:[...f.getGeometry()!.getCoordinates()]}))};
+      setOsmQueue(previous=>approveArea(previous,identity,entry));
+      setOsmStatus('Godkänd ögonblicksbild sparad i granskningskön.');
+      return;
+    }
+    setOsmStatus(errors.length?'Topologikontroll: '+errors.join(' '):'Lokal topologikontroll godkänd för '+anchors.length+' anslutningar. Aktuell OSM-data måste verifieras vid export.');
+  };
+  const prepareAreaAnchors=()=>{
+    const line=osmDraftSource.current.getFeatures()[0]?.getGeometry();
+    if(!(line instanceof LineString)){setOsmStatus('Kopiera först korridoren till ett utkast.');return;}
+    if(!osmWalkwayStatus.includes('tillgängliga för snappning')){setOsmStatus('OSM-gångvägar måste vara inlästa innan anslutningspunkter kan placeras.');return;}
+    const coords=line.getCoordinates();
+    // Endpoint indices 0 and 1 are reserved; internal anchors have independent IDs.
+    const source=osmAnchorSource.current;
+    for(const [index,position] of [coords[0],coords[coords.length-1]].entries()){
+      if(source.getFeatures().some(f=>f.get('endpoint_index')===index))continue;
+      const anchor=new Feature(new Point([...position]));
+      anchor.set('area_anchor',true);
+      anchor.set('endpoint_index',index);
+      anchor.set('osm_way_id','');
+      anchor.set('existing_node_id',null);
+      source.addFeature(anchor);
+    }
+    let nextIndex=Math.max(1,...source.getFeatures().map(f=>Number(f.get('endpoint_index'))))+1;
+    const crossings=findAreaCrossings(coords,osmCrossingSource.current.getFeatures().map(way=>({wayId:String(way.get('osm_way_id')??''),vertices:way.getGeometry()?.getCoordinates()??[],bridge:way.get('osm_bridge'),tunnel:way.get('osm_tunnel'),layer:way.get('osm_layer')})),source.getFeatures().map(f=>({position:f.getGeometry()!.getCoordinates(),wayId:f.get('osm_way_id'),suggestedWayId:f.get('suggested_way_id')})),rejectedAreaAnchorsRef.current[draftAreaCorridorRef.current??-1]??[]);
+    for(const crossing of crossings){
+      const anchor=new Feature(new Point(crossing.position));
+      anchor.set('area_anchor',true);
+      anchor.set('endpoint_index',nextIndex++);
+      anchor.set('osm_way_id','');
+      anchor.set('existing_node_id',null);
+      anchor.set('suggested_way_id',crossing.suggestedWayId);
+      source.addFeature(anchor);
+    }
+    setAnchorRevision(n=>n+1);
+    setOsmEditMode('idle');
+    setEditingOsmAnchors(true);
+    setOsmStatus('Ändpunkter och föreslagna interna korsningar visas. Klicka på en intern punkt för att bekräfta den. Alt + klick avfärdar den. Korsningar med åtkomstbegränsade vägar kräver särskild bekräftelse.');
+  };
+  const selectReviewCase=(caseId:string)=>{
+    if(caseId===selected)return;
+    const geometry=osmDraftSource.current.getFeatures()[0]?.getGeometry();
+    const saved=highlightedDivergence?osmQueue[highlightedDivergence]:undefined;
+    const hasUnsavedDraft=Boolean(geometry&&(
+      !saved||
+      JSON.stringify(geometry.getCoordinates())!==JSON.stringify(saved.coordinates)||
+      osmHighway!==saved.highway||
+      osmSurface!==saved.surface||
+      osmNote!==saved.note
+    ));
+    if(hasUnsavedDraft&&!window.confirm('Du har osparade ändringar i OSM-förslaget. Om du byter ärende försvinner de. Vill du fortsätta?'))return;
+    setSelected(caseId);
+  };
+  const useGkmAsOsmDraft=()=>{
+    const gkm=gkmSource.current.getFeatures().find(f=>String(f.get('case_id'))===selected);
+    const geometry=gkm?.getGeometry();
+    if(!geometry){setOsmStatus('Ingen GKM-geometri finns för det valda ärendet.');return;}
+    let line:LineString|null=null;
+    if(geometry.getType()==='LineString')line=(geometry as LineString).clone();
+    else if(geometry.getType()==='MultiLineString'){
+      const parts=(geometry as import('ol/geom/MultiLineString').default).getLineStrings();
+      line=parts.sort((a,b)=>b.getLength()-a.getLength())[0]?.clone()??null;
+    }
+    if(!line){setOsmStatus('GKM-geometrin kan inte användas som linje.');return;}
+    connectedDraftCandidateRef.current=null;
+    osmDraftSource.current.clear();osmDraftSource.current.addFeature(new Feature(line));
+    setOsmDraftCount(1);setOsmEditMode('idle');
+    setOsmStatus('GKM-geometrin har kopierats som utkast. Den är inte en verifierad saknad OSM-länk. Granska och korta av vid behov.');
+  };
+  const currentAreaExportIds=areaStorageRef.current?.area===stopAreaSelected&&!osmAnalysisBusy
+    ?areaExportSelection(osmQueue,stopAreaSelected,areaStorageRef.current?.signature??'',osmCandidates.length,areaCorridorDecisions,mergedAway):[];
+  const exportOsmChange=async(ids:string[]=osmExportSelection,area?:string)=>{
+    if(exportBusyRef.current)return;
+    const selectedEntries=selectedApprovals(osmQueue,ids);
+    if(!selectedEntries.length){setQueueExportStatus('Markera minst ett godkänt förslag för .osc-export.');return;}
+    const walkways=osmCrossingSource.current.getFeatures();
+    const changes=new Map<string,VerifiedWay>();
+    exportBusyRef.current=true;
+    setQueueExportStatus('Verifierar aktuell OSM-data…');
+    try{
+      const usedWays=requiredWayIds(selectedEntries);
+      for(const wayId of usedWays){
+        const feature=walkways.find(f=>String(f.get('osm_way_id'))===wayId);
+        const vertices=feature?.getGeometry()?.getCoordinates();
+        const rawIds=feature?.get('osm_node_ids') as unknown;
+        const verified=await verifyOsmWay(wayId,vertices,rawIds);
+        const localTags=feature?.get('osm_review_tags');
+        if(!localTags)throw new Error('OSM-way '+wayId+' saknar lokalt taggunderlag.');
+        verifyReviewTags(wayId,localTags,verified.tags);
+        changes.set(wayId,verified);
+      }
+      if(!exportSnapshotIsCurrent(osmQueueRef.current,selectedEntries))throw new Error('Ett markerat förslag har ändrats under exporten. Kontrollera godkännanden och försök igen.');
+      const {xml,modifiedWayCount}=generateOsmChange(selectedEntries,changes);
+      const url=URL.createObjectURL(new Blob([xml],{type:'application/xml'}));
+      const link=document.createElement('a');link.href=url;link.download=area?'osm-area-'+area+'-'+selectedEntries.length+'-corridors.osc':'osm-approved-'+selectedEntries.length+'-proposals.osc';link.click();URL.revokeObjectURL(url);
+      setQueueExportStatus('OSMChange (.osc) skapad för '+selectedEntries.length+' godkända förslag och '+modifiedWayCount+' ändrade befintliga OSM-vägar. Granska innan eventuell publicering.');
+    }catch(error){setQueueExportStatus('Bulkexport stoppad: '+String(error));}finally{exportBusyRef.current=false;}
+  };
+  const exportOsmDraft=async()=>{
+    const draft=osmDraftSource.current.getFeatures()[0]?.getGeometry();
+    if(!draft||draft.getCoordinates().length<2){setOsmStatus('Ingen giltig linje att exportera.');return;}
+    const coordinates=draft.getCoordinates();
+    const attached=Boolean(connectedDraftCandidateRef.current&&connectedDraftCandidateRef.current===highlightedDivergence);
+    const anchors=osmAnchorSource.current.getFeatures();
+    if(attached&&anchors.length!==2){setOsmStatus('Båda OSM-anslutningarna måste finnas före export.');return;}
+    const escape=(value:string)=>value.replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    const nodeXml:string[]=[];
+    const refs:string[]=[];
+    const wayChanges=new Map<string,{ids:string[];insertions:Array<{after:number;id:string;fraction:number}>;tags:Array<[string,string]>;version:string|null}>();
+    let nextId=-1;
+    const newNode=(coordinate:number[])=>{
+      const id=String(nextId--);
+      const [lon,lat]=toLonLat(coordinate);
+      nodeXml.push('  <node id="'+id+'" lat="'+lat.toFixed(8)+'" lon="'+lon.toFixed(8)+'" visible="true" />');
+      return id;
+    };
+    const closestSegment=(vertices:number[][],point:number[])=>{
+      let best={index:-1,distance:Infinity,fraction:0};
+      for(let i=0;i<vertices.length-1;i++){
+        const x=vertices[i+1][0]-vertices[i][0],y=vertices[i+1][1]-vertices[i][1];
+        const length=x*x+y*y;
+        if(!length)continue;
+        const fraction=Math.max(0,Math.min(1,((point[0]-vertices[i][0])*x+(point[1]-vertices[i][1])*y)/length));
+        const distance=Math.hypot(point[0]-vertices[i][0]-fraction*x,point[1]-vertices[i][1]-fraction*y);
+        if(distance<best.distance)best={index:i,distance,fraction};
+      }
+      return best;
+    };
+    const anchorIds=new Map<number,string>();
+    if(attached){
+      for(const endpoint of [0,1]){
+        const anchor=anchors.find(feature=>feature.get('endpoint_index')===endpoint);
+        const position=anchor?.getGeometry()?.getCoordinates();
+        if(!position){setOsmStatus('Anslutningspunkt saknar koordinater.');return;}
+        const wayId=String(anchor?.get('osm_way_id')??'');
+        const way=osmWalkwaySource.current.getFeatures().find(feature=>String(feature.get('osm_way_id'))===wayId);
+        const vertices=way?.getGeometry()?.getCoordinates();
+        const rawIds=way?.get('osm_node_ids') as unknown;
+        if(!way||!vertices||!Array.isArray(rawIds)||rawIds.length!==vertices.length||!rawIds.every(id=>typeof id==='number'&&Number.isSafeInteger(id)&&id>0)||! /^\d+$/.test(wayId)){
+          setOsmStatus('Export stoppad: OSM-way '+wayId+' saknar fullständig och verifierbar nodlista.');
+          return;
+        }
+        const segment=closestSegment(vertices,position);
+        if(segment.index<0||segment.distance>0.3){setOsmStatus('Export stoppad: anslutningen ligger inte på OSM-way '+wayId+'.');return;}
+        const ids=rawIds.map(String);
+        let nodeId:string;
+        const existingIndex=vertices.findIndex(vertex=>Math.hypot(vertex[0]-position[0],vertex[1]-position[1])<0.15);
+        if(existingIndex>=0){
+          nodeId=ids[existingIndex];
+        }else{
+          nodeId=newNode(position);
+          const record=wayChanges.get(wayId)??{ids,insertions:[],tags:[],version:null};
+          record.insertions.push({after:segment.index,id:nodeId,fraction:segment.fraction});
+          wayChanges.set(wayId,record);
+        }
+        anchorIds.set(endpoint,nodeId);
+      }
+    }
+    coordinates.forEach((coordinate,index)=>{
+      const endpoint=index===0?0:index===coordinates.length-1?1:null;
+      const id=endpoint!==null?anchorIds.get(endpoint):undefined;
+      refs.push(id??newNode(coordinate));
+    });
+    // JOSM requires the actual OSM version and original tags for modified ways.
+    // Fetch fresh OSM XML, and stop rather than exporting an incomplete way.
+    const currentWays=new Map<string,{version:string;tags:Array<[string,string]>;ids:string[]}>();
+    try{
+      for(const wayId of wayChanges.keys()){
+        const response=await fetch('https://api.openstreetmap.org/api/0.6/way/'+wayId+'/full');
+        if(!response.ok)throw new Error('OSM API HTTP '+response.status+' för way '+wayId);
+        const document=new DOMParser().parseFromString(await response.text(),'application/xml');
+        if(document.querySelector('parsererror'))throw new Error('Ogiltigt XML-svar för way '+wayId);
+        const way=Array.from(document.getElementsByTagName('way')).find(element=>element.getAttribute('id')===wayId);
+        const version=way?.getAttribute('version');
+        if(!way||!version||!/^\d+$/.test(version))throw new Error('Version saknas för way '+wayId);
+        const ids=Array.from(way.getElementsByTagName('nd')).map(element=>element.getAttribute('ref')??'');
+        const original=wayChanges.get(wayId)!;
+        if(ids.join(',')!==original.ids.join(','))throw new Error('OSM-way '+wayId+' har ändrats sedan det lokala underlaget skapades. Uppdatera underlaget före export.');
+        const tags=Array.from(way.getElementsByTagName('tag')).map(element=>[element.getAttribute('k')??'',element.getAttribute('v')??''] as [string,string]);
+        currentWays.set(wayId,{version,tags,ids});
+      }
+    }catch(error){setOsmStatus('Export stoppad: kunde inte verifiera aktuell OSM-data. '+String(error));return;}
+    const modifiedWays:string[]=[];
+    for(const [wayId,record] of wayChanges){
+      const ids=[...record.ids];
+      for(const insertion of [...record.insertions].sort((x,y)=>y.after-x.after||y.fraction-x.fraction)){
+        ids.splice(insertion.after+1,0,insertion.id);
+      }
+      const current=currentWays.get(wayId)!;
+      modifiedWays.push('  <way id="'+wayId+'" version="'+current.version+'" visible="true" action="modify">',
+        ...ids.map(id=>'    <nd ref="'+id+'" />'),
+        ...current.tags.map(([key,value])=>'    <tag k="'+escape(key)+'" v="'+escape(value)+'" />'),
+        '  </way>');
+    }
+    // Verify topology in the actual exported node lists, not just in the map.
+    if(attached){
+      const exportedWayNodes=new Map<string,string[]>();
+      for(const [wayId,record] of wayChanges){
+        const ids=[...record.ids];
+        for(const insertion of [...record.insertions].sort((x,y)=>y.after-x.after||y.fraction-x.fraction)){
+          ids.splice(insertion.after+1,0,insertion.id);
+        }
+        exportedWayNodes.set(wayId,ids);
+      }
+      for(const endpoint of [0,1]){
+        const anchor=anchors.find(feature=>feature.get('endpoint_index')===endpoint);
+        const wayId=String(anchor?.get('osm_way_id')??'');
+        const nodeId=anchorIds.get(endpoint);
+        const wayNodes=exportedWayNodes.get(wayId)??osmWalkwaySource.current.getFeatures()
+          .find(feature=>String(feature.get('osm_way_id'))===wayId)?.get('osm_node_ids') as unknown;
+        if(!nodeId||!refs.includes(nodeId)||!Array.isArray(wayNodes)||!wayNodes.map(String).includes(nodeId)){
+          setOsmStatus('Export stoppad: topologikontrollen misslyckades för anslutning '+(endpoint+1)+' till OSM-way '+wayId+'.');
+          return;
+        }
+      }
+    }
+    const tags=[['highway',osmHighway],...(osmSurface?[['surface',osmSurface]]:[])];
+    const xml=['<?xml version="1.0" encoding="UTF-8"?>',
+      '<osm version="0.6" generator="GKM-OSM-review" upload="false">',
+      ...nodeXml,'  <way id="'+nextId+'" visible="true">',
+      ...refs.map(ref=>'    <nd ref="'+ref+'" />'),
+      ...tags.map(([key,value])=>'    <tag k="'+escape(key)+'" v="'+escape(value)+'" />'),
+      '  </way>',...modifiedWays,'</osm>'].join('\n');
+    const url=URL.createObjectURL(new Blob([xml],{type:'application/xml'}));
+    const link=document.createElement('a');link.href=url;link.download='osm-review-'+selected+'.osm';link.click();URL.revokeObjectURL(url);
+    setOsmStatus('Topologikontroll godkänd för båda anslutningarna. JOSM-granskningsfil exporterad med '+wayChanges.size+' verifierade befintliga OSM-vägar och delade anslutningsnoder. Kontrollera förslaget i JOSM före eventuell uppladdning.');
+  };
+  useEffect(()=>{
+    if(!data||!selected||!mapRef.current)return;
     const format = new GeoJSON();
-    const activeIds = clusterId&&showClusterAll ? new Set(clusters.find(c=>c.cluster_id===clusterId)?.case_ids??[]) : new Set([selected]);
+    const activeIds = sidebarPerspective==='areas' && stopAreaSelected ? new Set(data.cases.filter(c=>c.stop_areas?.some(a=>a.gid===stopAreaSelected)).map(c=>c.case_id)) : clusterId&&showClusterAll ? new Set(clusters.find(c=>c.cluster_id===clusterId)?.case_ids??[]) : new Set([selected]);
     const load=(collection:FeatureCollection,source:VectorSource,visible:boolean)=>{
       source.clear();if(!visible)return;
       const features=format.readFeatures(collection,{dataProjection:'EPSG:4326',featureProjection:'EPSG:3857'}).filter(f=>activeIds.has(String(f.get('case_id'))));
@@ -166,7 +1109,12 @@ export default function App() {
     for(const source of [gkmSource.current,otpSource.current])source.changed();if(data.add){load(data.add,addSource.current,showAdd);const features=addSource.current.getFeatures();for(const feature of features){const role=feature.get('geometry_role');if((addGeometryMode==='overlap'&&role==='source')||(addGeometryMode==='source'&&role==='overlap'))addSource.current.removeFeature(feature);}}else addSource.current.clear();
     stopSource.current.clear();
     if(showPoints&&data.stop_points){
-      stopSource.current.addFeatures(format.readFeatures(data.stop_points,{dataProjection:'EPSG:4326',featureProjection:'EPSG:3857'}).filter(f=>activeIds.has(String(f.get('case_id')))));
+      const points=format.readFeatures(data.stop_points,{dataProjection:'EPSG:4326',featureProjection:'EPSG:3857'}).filter(f=>activeIds.has(String(f.get('case_id'))));
+      if(sidebarPerspective==='areas'&&stopAreaSelected){
+        const unique=uniqueAreaStopPoints(points.map(feature=>({stop_point_id:feature.get('stop_point_id'),feature})));
+        for(const {feature} of unique)feature.set('area_stop_marker',true);
+        stopSource.current.addFeatures(unique.map(p=>p.feature));
+      }else stopSource.current.addFeatures(points);
     }
     stopSource.current.changed();
     setPointInfo(null);
@@ -176,8 +1124,21 @@ export default function App() {
       const sourceExtent=source.getExtent();
       if(sourceExtent&&!isEmpty(sourceExtent))extend(extent,sourceExtent);
     }
-    if(!isEmpty(extent))mapRef.current.getView().fit(extent,{padding:[80,80,80,80],maxZoom:18,duration:250});
-  },[data,selected,showGkm,showOtp,showAdd,showPoints,addGeometryMode,clusterId,showClusterAll,clusters]);
+    if(!isEmpty(extent)){
+      const view=mapRef.current.getView();
+      const scope=sidebarPerspective==='areas'?'area:'+stopAreaSelected:'route:'+selected+':'+clusterId+':'+showClusterAll;
+      if(mapScopeRef.current===scope)return;
+      const first=mapScopeRef.current===null;
+      mapScopeRef.current=scope;
+      if(first){
+        const saved=initialMapPosition;
+        if(Array.isArray(saved?.center)&&saved.center.length===2&&saved.center.every(Number.isFinite)&&Number.isFinite(saved.zoom)){
+          view.cancelAnimations();view.setCenter(saved.center);view.setZoom(saved.zoom);return;
+        }
+      }
+      view.fit(extent,{padding:[80,80,80,80],maxZoom:18,duration:250});
+    }
+  },[data,selected,showGkm,showOtp,showAdd,showPoints,addGeometryMode,clusterId,showClusterAll,clusters,sidebarPerspective,stopAreaSelected]);
   useEffect(()=>{
     const frame = requestAnimationFrame(()=>{
       mapRef.current?.updateSize();
@@ -194,137 +1155,36 @@ export default function App() {
   const update=(key:keyof Review,value:string)=>setReviews(prev=>({...prev,[selected]:{...review,[key]:value}}));
   const [comparisonMode,setComparisonMode]=useState<'distance'|'time'>('distance');
   const [addFilter,setAddFilter]=useState<'all'|'yes'|'no'|'unknown'>('all');
-  const lengthRanges = [
-    {label:"OTP minst 20 % kortare",min:0,max:0.8},
-    {label:"OTP 5–20 % kortare",min:0.8,max:0.95},
-    {label:"Ungefär samma längd (±5 %)",min:0.95,max:1.05},
-    {label:"OTP 5–20 % längre",min:1.05,max:1.2},
-    {label:"OTP 20–50 % längre",min:1.2,max:1.5},
-    {label:"OTP 50–100 % längre",min:1.5,max:2},
-    {label:"OTP 2–3 gånger så lång",min:2,max:3},
-    {label:"OTP mer än 3 gånger så lång",min:3,max:Infinity}
-  ];
+  
   const [comparableOnly,setComparableOnly] = useState(false);
-  const isComparable=(c:Case)=>[
-    "HIGH_GEOMETRY_AGREEMENT",
-    "PARTIAL_GEOMETRY_AGREEMENT",
-    "LOW_GEOMETRY_AGREEMENT"
-  ].includes(c.quality_category??"");
-  const ratioForMode=(c:Case,mode:'distance'|'time'):number|null=>{
-    if(mode==='distance')return c.otp_60_length_ratio;
-    const g=metricForRaw(c.details?.duration_seconds),o=metricForRaw(c.details?.otp_duration_s);
-    return g!==null&&o!==null&&g>0&&o>0?o/g:null;
-  };
-  const lengthMatches=(c:Case)=>{
-    if(lengthRange===null)return true;
-    const range=lengthRanges[lengthRange];
-    const ratio=ratioForMode(c,comparisonMode);
-    return Boolean(range&&typeof ratio==="number"&&Number.isFinite(ratio)&&ratio>0&&ratio>=range.min&&ratio<range.max);
-  };
-  const qualityMatches=(c:Case)=>qualityFilter==='ALL'||c.quality_category===qualityFilter;
-  const addMatches=(c:Case)=>addFilter==='all'||(addFilter==='yes'?c.contains_add===true:addFilter==='no'?c.contains_add===false:c.contains_add==null);
-  const metricForRaw=(raw:unknown):number|null=>{if(raw===null||raw===undefined||raw==='')return null;const n=Number(raw);return Number.isFinite(n)&&n>=0?n:null;};
-  const classifyForMode=(c:Case,mode:'distance'|'time')=>{if(mode==='distance')return c.severity_band;if(c.severity_band==='NOT_ELIGIBLE'||c.severity_band==='NO_ROUTE')return c.severity_band;const g=metricForRaw(c.details?.duration_seconds),o=metricForRaw(c.details?.otp_duration_s);if(g===null||o===null||g<=0||o<=0)return 'OTHER';const ratio=o/g;return ratio<.5?'VERY_SHORT':ratio<.75?'MODERATELY_SHORT':ratio<.9?'SLIGHTLY_SHORT':ratio<=1.1?'SIMILAR':'LONGER';};
+  const isComparable=(c:Case)=>isComparableFilter(c);
+  const lengthMatches=(c:Case)=>lengthMatchesFilter(c,lengthRange,comparisonMode);
+  const qualityMatches=(c:Case)=>qualityMatchesFilter(c, qualityFilter);
+  const addMatches=(c:Case)=>addMatchesFilter(c, addFilter);
   const classifyCase=(c:Case)=>classifyForMode(c,comparisonMode);
-  const isDeviationForMode=(c:Case,mode:'distance'|'time')=>['LONGER','MODERATELY_SHORT','VERY_SHORT'].includes(classifyForMode(c,mode));
   const categoryLabel=(value:string)=>{const labels:Record<string,string>={SIMILAR:'Likvärdig tid (±10 %)',SLIGHTLY_SHORT:'OTP 10–25 % snabbare',MODERATELY_SHORT:'OTP 25–50 % snabbare',VERY_SHORT:'OTP över 50 % snabbare',LONGER:'OTP över 10 % långsammare',OTHER:'Övriga/ej tidsjämförbara'};return comparisonMode==='time'?(labels[value]??categoryOptions.find(o=>o.value===value)?.label??value):(categoryOptions.find(o=>o.value===value)?.label??value);};
   const municipalities=useMemo(()=>{const m=new globalThis.Map<string,string>();for(const c of data?.cases??[])for(const v of c.municipalities??[])m.set(v.number,v.name);return [...m].sort((a,b)=>a[1].localeCompare(b[1],'sv'));},[data]);
+  const municipalityCounts=useMemo(()=>{const result:Record<string,number>={};for(const c of data?.cases??[]){if((filter!=='ALL'&&classifyCase(c)!==filter)||!addMatches(c)||!qualityMatches(c)||!lengthMatches(c)||(comparableOnly&&!isComparable(c)))continue;const ids=c.municipalities?.map(m=>m.number)??[];for(const id of new Set(ids.length?ids:['UNKNOWN']))result[id]=(result[id]??0)+1;}return result;},[data,filter,addFilter,comparisonMode,qualityFilter,lengthRange,comparableOnly]);
   const isSelectedDeviation=(c:Case)=>isDeviationForMode(c,comparisonMode);
-  const stopAreaMatches=(c:Case)=>!stopAreaSelected||Boolean(c.stop_areas?.some(a=>a.gid===stopAreaSelected));
+  const stopAreaMatches=(c:Case)=>stopAreaMatchesFilter(c, stopAreaSelected);
+  const municipalityMatches=(c:Case)=>municipalityMatchesFilter(c, municipalitiesSelected);
   const clusterIds=useMemo(()=>new Set(clusters.find(c=>c.cluster_id===clusterId)?.case_ids??[]),[clusters,clusterId]);
-  const municipalityCounts=useMemo(()=>{
-    const result:Record<string,number>={};
-    const query=caseQuery.trim().toLocaleLowerCase("sv");
-    for(const c of data?.cases??[]){
-      if(
-        (clusterId&&!clusterIds.has(c.case_id))||
-        (filter!=='ALL'&&classifyCase(c)!==filter)||
-        !stopAreaMatches(c)||
-        (deviationsOnly&&!isSelectedDeviation(c))||
-        !addMatches(c)||
-        !qualityMatches(c)||
-        !lengthMatches(c)||
-        (comparableOnly&&!isComparable(c))||
-        (query&&![c.start_gid,c.end_gid,c.case_id].some(v=>
-          String(v??"").toLocaleLowerCase("sv").includes(query)
-        ))
-      )continue;
-      const ids=c.municipalities?.map(m=>m.number)??[];
-      for(const id of new Set(ids.length?ids:['UNKNOWN'])){
-        result[id]=(result[id]??0)+1;
-      }
+  useEffect(()=>{const q=caseQuery.trim().toLowerCase();if(!q.includes('_s')||!divergenceData||!data)return;const matches=divergenceData.features.filter(f=>String(f.properties?.candidate_id??'').toLowerCase()===q);if(!matches.length){setCandidateSearchMessage('Inget kandidat-ID matchar sökningen.');return;}const ids=new Set(matches.flatMap(f=>Array.isArray(f.properties?.affected_pair_ids)?f.properties.affected_pair_ids:[]));let cancelled=false;(async()=>{for(const c of data.cases){const parts=[String(c.start_gid).trim(),String(c.end_gid).trim()].sort();const digest=await crypto.subtle.digest('SHA-1',new TextEncoder().encode(parts.join('|')));const pairId=Array.from(new Uint8Array(digest)).map(b=>b.toString(16).padStart(2,'0')).join('').slice(0,20);if(cancelled)return;if(ids.has(pairId)){setCaseQuery('');setSelected(c.case_id);setTab('osm');setHighlightedDivergence(q);setCandidateSearchMessage('Kandidat '+q+' hittad och granskningsärendet valt.');return;}}setCandidateSearchMessage('Kandidaten finns, men inget granskningsärende matchar.');})();return()=>{cancelled=true;};},[caseQuery,divergenceData,data]);
+  const areaOptions=useMemo(()=>{
+    const groups=new Map<string,{gid:string;name:string|null;cases:Case[]}>();
+    for(const c of data?.cases??[])for(const a of c.stop_areas??[]){
+      if(!groups.has(a.gid))groups.set(a.gid,{gid:a.gid,name:a.name,cases:[]});
+      groups.get(a.gid)!.cases.push(c);
     }
-    return result;
-  },[data,filter,addFilter,comparisonMode,qualityFilter,lengthRange,comparableOnly,clusterId,clusterIds,caseQuery,stopAreaSelected,deviationsOnly]);
-  const municipalityMatches=(c:Case)=>(!municipalitiesSelected.length||municipalitiesSelected.some(number=>number==='UNKNOWN'?!(c.municipalities?.length):c.municipalities?.some(m=>m.number===number)));
-  const clusterMatchCounts=useMemo(()=>{
-    const matchingIds=new Set(
-      (data?.cases??[])
-        .filter(c=>
-          stopAreaMatches(c)&&
-          (!deviationsOnly||isSelectedDeviation(c))&&
-          municipalityMatches(c)&&
-          addMatches(c)&&
-          qualityMatches(c)&&
-          lengthMatches(c)&&
-          (!comparableOnly||isComparable(c))&&
-          (filter==='ALL'||classifyCase(c)===filter)&&
-          (!caseQuery.trim()||
-            [c.start_gid,c.end_gid,c.case_id].some(v=>
-              String(v??"").toLocaleLowerCase("sv").includes(caseQuery.trim().toLocaleLowerCase("sv"))
-            ))
-        )
-        .map(c=>c.case_id)
-    );
-    return Object.fromEntries(
-      clusters.map(cluster=>[
-        cluster.cluster_id,
-        cluster.case_ids.filter(id=>matchingIds.has(id)).length
-      ])
-    ) as Record<string,number>;
-  },[data,clusters,filter,municipalitiesSelected,addFilter,comparisonMode,qualityFilter,lengthRange,comparableOnly,caseQuery,stopAreaSelected,deviationsOnly]);
-  const cases=useMemo(()=>data?.cases.filter(c=>(!clusterId||clusterIds.has(c.case_id))&&municipalityMatches(c)&&stopAreaMatches(c)&&(!deviationsOnly||isSelectedDeviation(c))&&addMatches(c)&&qualityMatches(c)&&lengthMatches(c)&&(!comparableOnly||isComparable(c))&&(filter==='ALL'||classifyCase(c)===filter)&&(!caseQuery.trim()||[c.start_gid,c.end_gid,c.case_id].some(v=>String(v??"").toLocaleLowerCase("sv").includes(caseQuery.trim().toLocaleLowerCase("sv")))))??[],[data,filter,municipalitiesSelected,stopAreaSelected,deviationsOnly,addFilter,comparisonMode,qualityFilter,lengthRange,comparableOnly,clusterId,clusterIds,caseQuery]);
-  useEffect(()=>{
-    if(!data)return;
-    if(cases.some(c=>c.case_id===selected))return;
-    setSelected(cases[0]?.case_id??"");
-  },[data,cases,selected]);
-  const searchMatchCount=useMemo(()=>{
-    const query=caseQuery.trim().toLocaleLowerCase("sv");
-    if(!query)return 0;
-    return data?.cases.filter(c=>
-      [c.start_gid,c.end_gid,c.case_id].some(v=>
-        String(v??"").toLocaleLowerCase("sv").includes(query)
-      )
-    ).length??0;
-  },[data,caseQuery]);
-  const counts=useMemo(()=>Object.fromEntries(categoryOptions.map(option=>[
-    option.value,
-    data?.cases.filter(c=>
-      (!clusterId||clusterIds.has(c.case_id))&&
-      stopAreaMatches(c)&&
-      (!deviationsOnly||isSelectedDeviation(c))&&
-      municipalityMatches(c)&&
-      addMatches(c)&&
-      qualityMatches(c)&&
-      lengthMatches(c)&&
-      (!comparableOnly||isComparable(c))&&
-      (option.value==='ALL'||classifyCase(c)===option.value)&&
-      (!caseQuery.trim()||[c.start_gid,c.end_gid,c.case_id].some(v=>
-        String(v??"").toLocaleLowerCase("sv").includes(caseQuery.trim().toLocaleLowerCase("sv"))
-      ))
-    ).length??0
-  ])),[data,clusterId,clusterIds,municipalitiesSelected,addFilter,comparisonMode,qualityFilter,lengthRange,comparableOnly,caseQuery,stopAreaSelected,deviationsOnly]);
-  type OverviewSelection = {
-    quality?: string;
-    municipality?: string;
-    stopArea?: string;
-    deviationsOnly?: boolean;
-    comparison?: 'distance'|'time';
-    add?: 'all'|'yes'|'no'|'unknown';
-    length?: number|null;
-    comparable?: boolean;
-  };
+    const query=areaQuery.trim().toLocaleLowerCase('sv');
+    return [...groups.values()].filter(a=>(!query||(a.name??'').toLocaleLowerCase('sv').includes(query)||a.gid.includes(query))
+      &&(!areaDeviationOnly||a.cases.some(c=>isSelectedDeviation(c)))
+      &&a.cases.some(c=>municipalityMatches(c)&&qualityMatches(c)))
+      .sort((a,b)=>(a.name??a.gid).localeCompare(b.name??b.gid,'sv'));
+  },[data,areaQuery,areaDeviationOnly,comparisonMode,municipalitiesSelected,qualityFilter]);
+  const cases=useMemo(()=>data?.cases.filter(c=>matchesCase(c,{clusterId,clusterIds,municipalitiesSelected,stopAreaSelected,deviationsOnly,addFilter,qualityFilter,lengthRange,comparableOnly,filter,comparisonMode,caseQuery}))??[],[data,filter,municipalitiesSelected,stopAreaSelected,deviationsOnly,addFilter,comparisonMode,qualityFilter,lengthRange,comparableOnly,clusterId,clusterIds,caseQuery]);
+  const counts=useMemo(()=>Object.fromEntries(categoryOptions.map(option=>[option.value,data?.cases.filter(c=>((!municipalitiesSelected.length||municipalitiesSelected.some(number=>number==='UNKNOWN'?!(c.municipalities?.length):c.municipalities?.some(m=>m.number===number))))&&addMatches(c)&&qualityMatches(c)&&lengthMatches(c)&&(!comparableOnly||isComparable(c))&&(option.value==='ALL'||classifyCase(c)===option.value)).length??0])),[data,municipalitiesSelected,addFilter,comparisonMode,qualityFilter,lengthRange,comparableOnly]);
+  
   const activeFilterCount=[
     qualityFilter!=="ALL",
     comparableOnly&&![
@@ -358,45 +1218,83 @@ export default function App() {
   };
   const openOverviewSelection=(selection:OverviewSelection={})=>{
     clearAllFilters();
-    const quality=selection.quality??"ALL";
-    const add=selection.add??"all";
-    const length=selection.length??null;
-    const comparable=selection.comparable??false;
-    setQualityFilter(quality);
-    setAddFilter(add);
-    setLengthRange(length);
-    setComparableOnly(comparable);
-    if(selection.municipality)setMunicipalitiesSelected([selection.municipality]);
-    if(selection.stopArea)setStopAreaSelected(selection.stopArea);
-    setDeviationsOnly(selection.deviationsOnly??false);
-    const selectionMode=selection.comparison??comparisonMode;
-    setComparisonMode(selectionMode);
-    const range=length===null?null:lengthRanges[length];
-    const first=data?.cases.find(c=>
-      (quality==="ALL"||c.quality_category===quality)&&
-      (add==="all"||(add==="yes"?c.contains_add===true:
-        add==="no"?c.contains_add===false:c.contains_add==null))&&
-      (!selection.municipality||(
-        selection.municipality==="UNKNOWN"
-          ? !c.municipalities?.length
-          : c.municipalities?.some(m=>m.number===selection.municipality)
-      ))&&
-       (!selection.stopArea||c.stop_areas?.some(a=>a.gid===selection.stopArea))&&
-       (!selection.deviationsOnly||isDeviationForMode(c,selectionMode))&&
-      (!comparable||isComparable(c))&&
-      (!range||(
-        ratioForMode(c,selectionMode)!==null&&
-        (ratioForMode(c,selectionMode) as number)>=range.min&&
-        (ratioForMode(c,selectionMode) as number)<range.max
-      ))
-    );
+    const f=overviewFilters(selection,comparisonMode);
+    setQualityFilter(f.qualityFilter);
+    setAddFilter(f.addFilter);
+    setLengthRange(f.lengthRange);
+    setComparableOnly(f.comparableOnly);
+    setMunicipalitiesSelected(f.municipalitiesSelected);
+    setStopAreaSelected(f.stopAreaSelected);
+    setDeviationsOnly(f.deviationsOnly);
+    setComparisonMode(f.comparisonMode);
+    const first=data?.cases.find(c=>matchesCase(c,f));
     setSelected(first?.case_id??"");
     setActiveView("map");
     requestAnimationFrame(()=>mapRef.current?.updateSize());
   };
-
+  useEffect(()=>{if(cases.length&&!cases.some(c=>c.case_id===selected))setSelected(cases[0].case_id);},[cases,selected]);
   const reviewed=Object.values(reviews).filter(r=>r.decision).length;
-  const [tab,setTab]=useState<'information'|'comparison'|'review'>('information');
+  const [tab,setTab]=useState<'information'|'comparison'|'osm'>(initialWorkspace.tab==='osm'||initialWorkspace.tab==='comparison'?initialWorkspace.tab:'information');
+  useEffect(()=>{
+    if(!data||!selected)return;
+    try{localStorage.setItem('gkm-workspace-v1',JSON.stringify({activeView,area:stopAreaSelected,perspective:sidebarPerspective,tab,selected,corridor:activeOsmCandidate??(!restoredAnalysisRef.current?initialWorkspace.corridor:null),analyzed:osmCandidates.length>0||(!restoredAnalysisRef.current&&initialWorkspace.analyzed)}));}catch(error){console.error('Kunde inte spara arbetsläge',error);}
+  },[data,selected,activeView,stopAreaSelected,sidebarPerspective,tab,activeOsmCandidate,osmCandidates]);
+  useEffect(()=>{
+    if(pendingAreaOpen||!data||!selected||restoredAnalysisRef.current||!initialWorkspace.analyzed||sidebarPerspective!=='areas'||!stopAreaSelected||stopAreaSelected!==initialWorkspace.area)return;
+    void analyzeStopAreaOsm();
+  },[data,selected,sidebarPerspective,stopAreaSelected]);
+
+  const openQueueEntry=(id:string)=>{
+    setQueueOpenError('');
+    const entry=osmQueue[id];
+    if(!entry)return;
+    if(id.startsWith('area:')||entry.areaIdentity){
+      const identity=entry.areaIdentity;
+      if(!identity){setQueueOpenError('Äldre områdesförslag saknar säker korridoridentitet. Öppna området och granska korridoren på nytt.');return;}
+      if(!data?.cases.some(c=>c.stop_areas?.some(a=>a.gid===identity.area))){setQueueOpenError('Förslagets hållplatsområde finns inte i aktuellt underlag.');return;}
+      setPendingAreaOpen(id);
+      setSidebarPerspective('areas');setStopAreaSelected(identity.area);
+      setActiveView('map');setReviewPanelOpen(true);setTab('osm');
+      return;
+    }
+    if(!entry.caseId||!data?.cases.some(c=>c.case_id===entry.caseId)){setQueueOpenError('Förslagets sträcka finns inte i aktuellt underlag.');return;}
+    setPendingAreaOpen(null);
+    setPendingRouteOpen(id);
+    setSidebarPerspective('routes');setSelected(entry.caseId);
+    setActiveView('map');setReviewPanelOpen(true);setTab('osm');
+  };
+  useEffect(()=>{
+    if(!pendingRouteOpen||sidebarPerspective!=='routes')return;
+    const entry=osmQueueRef.current[pendingRouteOpen];
+    if(!entry||entry.caseId!==selected)return;
+    restoreOsmQueueEntry(pendingRouteOpen);
+    setPendingRouteOpen(null);
+  },[pendingRouteOpen,sidebarPerspective,selected]);
+  const pendingAnalysisRef=useRef<string|null>(null);
+  useEffect(()=>{
+    if(!pendingAreaOpen){pendingAnalysisRef.current=null;return;}
+    const entry=osmQueueRef.current[pendingAreaOpen];
+    const identity=entry?.areaIdentity;
+    if(!identity||sidebarPerspective!=='areas'||stopAreaSelected!==identity.area)return;
+    if(osmAnalysisBusy)return;
+    const storage=areaStorageRef.current;
+    if(!storage||storage.area!==identity.area||!osmCandidates.length){
+      if(pendingAnalysisRef.current===pendingAreaOpen){
+        setOsmStatus('Kunde inte öppna områdesförslaget: kandidatunderlag eller sparad granskning saknas.');
+        setPendingAreaOpen(null);return;
+      }
+      pendingAnalysisRef.current=pendingAreaOpen;
+      void analyzeStopAreaOsm().finally(()=>setAnchorRevision(n=>n+1));
+      return;
+    }
+    const result=reopenAreaApproval(entry,storage.area,storage.signature,osmCandidates.length,mergedAway,areaDraftsRef.current);
+    setPendingAreaOpen(null);
+    if(!result.ok){setOsmStatus(result.reason);return;}
+    if(draftAreaCorridorRef.current!==result.corridor)areaDraftsRef.current[result.corridor]=result.draft;
+    setAreaAction('review');setShowRejectedCorridors(true);
+    useCandidateAsDraft(osmCandidates[result.corridor],result.corridor);
+    setOsmStatus('Sparat områdesförslag öppnat. Aktuellt utkast har företräde framför godkänd snapshot.');
+  },[pendingAreaOpen,sidebarPerspective,stopAreaSelected,osmAnalysisBusy,osmCandidates,mergedAway,anchorRevision]);
   const selectedGeometry=inspected==='gkm'?data?.gkm:inspected==='otp'?data?.otp:null;
   const selectedProperties=selectedGeometry?.features.find(f=>f.properties?.case_id===selected)?.properties;
   const metricFor=(c:Case,key:string)=>{const raw=c.details?.[key];if(raw===null||raw===undefined||raw==='')return null;const n=Number(raw);return Number.isFinite(n)&&n>=0?n:null;};
@@ -426,24 +1324,16 @@ export default function App() {
     <div className="eyebrow" style={{fontSize:10,marginBottom:2}}>Team Geografi · pilot</div>
     <h1 style={{fontSize:17,lineHeight:1.2,margin:0}}>OSM som alternativ till GKM:s gångvägar</h1>
   </div>
-  <nav className="main-view-tabs" aria-label="Huvudvy" style={{margin:0,flexShrink:0}}><button type="button" className={activeView==="overview"?"active":""} aria-current={activeView==="overview"?"page":undefined} onClick={()=>setActiveView("overview")}>Översikt</button><button type="button" className={activeView==="map"?"active":""} aria-current={activeView==="map"?"page":undefined} onClick={()=>setActiveView("map")}>Karta & granskning</button></nav>
+  <nav className="main-view-tabs" aria-label="Huvudvy" style={{margin:0,flexShrink:0}}><button type="button" className={activeView==="overview"?"active":""} aria-current={activeView==="overview"?"page":undefined} onClick={()=>setActiveView("overview")}>Översikt</button><button type="button" className={activeView==="map"?"active":""} aria-current={activeView==="map"?"page":undefined} onClick={()=>setActiveView("map")}>Karta & granskning</button><button type="button" className={activeView==="queue"?"active":""} aria-current={activeView==="queue"?"page":undefined} onClick={()=>setActiveView("queue")}>Granskningskö ({Object.keys(osmQueue).length})</button></nav>
   <div className="comparison-toggle" role="group" aria-label="Jämför gångvägar efter sträcka eller tid" style={{flexShrink:0,margin:0}}><button type="button" className={comparisonMode==='distance'?'active':''} aria-pressed={comparisonMode==='distance'} onClick={()=>setComparisonMode('distance')}>Sträcka</button><button type="button" className={comparisonMode==='time'?'active':''} aria-pressed={comparisonMode==='time'} onClick={()=>setComparisonMode('time')}>Tid</button></div>
-  <button type="button" className="primary" style={{flexShrink:0,padding:'10px 14px',fontSize:13,whiteSpace:'nowrap'}} disabled={!reviewed} onClick={()=>data&&exportCsv(data.cases,reviews)} title={`Exportera ${reviewed} bedömningar`}>↓ Exportera ({reviewed})</button>
+  <button type="button" className="primary" style={{flexShrink:0,padding:'10px 14px',fontSize:13,whiteSpace:'nowrap'}} disabled={!reviewed} onClick={()=>data&&exportCsv(data.cases,reviews)} title={`Exportera ${reviewed} bedömningar`}>↓ Exportera CSV ({reviewed})</button>
 </header><section className="population-overview" hidden={activeView!=="overview"}>
   <h2>Populationsöversikt</h2>
   <p className="overview-note">Vi jämför gångvägar beräknade med OpenStreetMap (OSM) och OpenTripPlanner (OTP) med befintliga gångvägar i GKM för att bedöma hur väl OSM kan ersätta dagens underlag.</p>
   <p className="overview-note" role="status">{comparisonMode==='distance'?'Jämförelseläge: Sträcka. Längdskillnader visas i analyserna längre ned.':'Jämförelseläge: Tid. Tidsskillnader visas i analyserna längre ned. Tiderna kan bygga på olika hastighetsmodeller.'}</p>
   <p>Geometrisk jämförelse mellan GKM och OTP/OSM. Samtliga riktade gånglänkar ingår.</p>
   {data && (() => {
-    const counts = Object.fromEntries(
-      qualityOptions.filter(o=>o.value!=="ALL").map(o=>[
-        o.value, data.cases.filter(c=>c.quality_category===o.value).length
-      ])
-    );
-    const total = data.cases.length;
-    const comparable = (counts.HIGH_GEOMETRY_AGREEMENT||0)
-      +(counts.PARTIAL_GEOMETRY_AGREEMENT||0)
-      +(counts.LOW_GEOMETRY_AGREEMENT||0);
+    const {counts,total,comparable,addCounts,withAdd,withoutAdd}=populationStats(data.cases);
     const pct = (n:number,d:number) => d ? (100*n/d).toLocaleString("sv-SE",{maximumFractionDigits:1})+" %" : "–";
     const fmt = (n:number) => n.toLocaleString("sv-SE");
     const categories = [
@@ -458,139 +1348,16 @@ export default function App() {
       ["GEOMETRY_NOT_COMPARABLE","Geometri ej jämförbar"]
     ];
 
-    const lengthCases = data.cases.filter(c =>
-      categories.some(category => category.key === c.quality_category) &&
-      typeof ratioForMode(c,comparisonMode) === "number" &&
-      Number.isFinite(ratioForMode(c,comparisonMode)) &&
-      (ratioForMode(c,comparisonMode) as number) > 0
-    );
-    const lengthValues = lengthCases
-      .map(c => ratioForMode(c,comparisonMode) as number)
-      .sort((a,b) => a-b);
-    const lengthPercentile = (p:number) =>
-      lengthValues.length
-        ? lengthValues[Math.round((lengthValues.length-1)*p)]
-        : null;
-    const lengthFmt = (n:number|null) =>
-      n===null ? "–" : n.toLocaleString("sv-SE",{maximumFractionDigits:3});
-    const lengthBins = [
-      {label:`OTP minst 20 % ${comparisonMode==='distance'?'kortare':'snabbare'}`, min:0, max:0.8},
-      {label:`OTP 5–20 % ${comparisonMode==='distance'?'kortare':'snabbare'}`, min:0.8, max:0.95},
-      {label:`Ungefär samma ${comparisonMode==='distance'?'längd':'tid'} (±5 %)`, min:0.95, max:1.05},
-      {label:`OTP 5–20 % ${comparisonMode==='distance'?'längre':'långsammare'}`, min:1.05, max:1.2},
-      {label:`OTP 20–50 % ${comparisonMode==='distance'?'längre':'långsammare'}`, min:1.2, max:1.5},
-      {label:`OTP 50–100 % ${comparisonMode==='distance'?'längre':'långsammare'}`, min:1.5, max:2},
-      {label:`OTP 2–3 gånger så ${comparisonMode==='distance'?'lång':'långsam'}`, min:2, max:3},
-      {label:`OTP mer än 3 gånger så ${comparisonMode==='distance'?'lång':'långsam'}`, min:3, max:Infinity}
-    ].map(bin => {
-      const subset = lengthCases.filter(c =>
-        (ratioForMode(c,comparisonMode) as number)>=bin.min &&
-        (ratioForMode(c,comparisonMode) as number)<bin.max
-      );
-      return {
-        ...bin,
-        total:subset.length,
-        counts:categories.map(category=>({
-          ...category,
-          count:subset.filter(c=>c.quality_category===category.key).length
-        }))
-      };
-    });
-    const maxLengthBin = Math.max(1,...lengthBins.map(bin=>bin.total));
+    const {lengthCases,lengthValues,lengthPercentile,lengthBins,maxLengthBin}=ratioOverview(data.cases,comparisonMode,categories);
+    const lengthFmt = (n:number|null) => n===null ? "–" : n.toLocaleString("sv-SE",{maximumFractionDigits:3});
     const openLengthRange = (index:number,quality:string="ALL") =>
-      openOverviewSelection({length:index,quality,comparison:comparisonMode});
-    const addCounts = {
-      yes: data.cases.filter(c=>c.contains_add===true).length,
-      no: data.cases.filter(c=>c.contains_add===false).length,
-      unknown: data.cases.filter(c=>c.contains_add==null).length
-    };
-    const addAgreement = (status:boolean) => {
-      const subset = data.cases.filter(c=>c.contains_add===status);
-      const high = subset.filter(c=>c.quality_category==="HIGH_GEOMETRY_AGREEMENT").length;
-      const partial = subset.filter(c=>c.quality_category==="PARTIAL_GEOMETRY_AGREEMENT").length;
-      const low = subset.filter(c=>c.quality_category==="LOW_GEOMETRY_AGREEMENT").length;
-      return {high,partial,low,total:high+partial+low};
-    };
-    const withAdd = addAgreement(true);
-    const withoutAdd = addAgreement(false);
-    const municipalityStats = new globalThis.Map<string,{
-      name:string;number:string;total:number;comparable:number;high:number;partial:number;low:number;addYes:number;addNo:number;addUnknown:number;addComparable:number;addLow:number;noAddComparable:number;noAddLow:number
-    }>();
-    for (const c of data.cases) {
-      const names = [...new Set((c.municipalities||[]).map(m=>m.name).filter(Boolean))];
-      for (const name of names.length ? names : ["Okänd kommun"]) {
-        const number = c.municipalities?.find(m=>m.name===name)?.number ?? "UNKNOWN";
-        const row = municipalityStats.get(name) || {
-          name,number,total:0,comparable:0,high:0,partial:0,low:0,addYes:0,addNo:0,addUnknown:0,addComparable:0,addLow:0,noAddComparable:0,noAddLow:0
-        };
-        row.total++;
-        if(c.contains_add===true) row.addYes++;
-        else if(c.contains_add===false) row.addNo++;
-        else row.addUnknown++;
-        if (c.quality_category==="HIGH_GEOMETRY_AGREEMENT") {
-          row.high++;row.comparable++;
-        } else if (c.quality_category==="PARTIAL_GEOMETRY_AGREEMENT") {
-          row.partial++;row.comparable++;
-        } else if (c.quality_category==="LOW_GEOMETRY_AGREEMENT") {
-          row.low++;row.comparable++;
-        }
-        if (
-          c.quality_category==="HIGH_GEOMETRY_AGREEMENT" ||
-          c.quality_category==="PARTIAL_GEOMETRY_AGREEMENT" ||
-          c.quality_category==="LOW_GEOMETRY_AGREEMENT"
-        ) {
-          if (c.contains_add===true) {
-            row.addComparable++;
-            if(c.quality_category==="LOW_GEOMETRY_AGREEMENT") row.addLow++;
-          } else if(c.contains_add===false) {
-            row.noAddComparable++;
-            if(c.quality_category==="LOW_GEOMETRY_AGREEMENT") row.noAddLow++;
-          }
-        }
-        municipalityStats.set(name,row);
-      }
-    }
-    const municipalityRows = [...municipalityStats.values()]
-      .filter(r=>r.name!=="Okänd kommun" && r.comparable>=municipalityMinCount)
-      .sort((a,b)=>{
-        if(municipalitySort==="name") return a.name.localeCompare(b.name,"sv");
-        if(municipalitySort==="total") return b.total-a.total;
-        if(municipalitySort==="add")
-          return b.addYes/Math.max(b.total,1)-a.addYes/Math.max(a.total,1) || b.total-a.total;
-        if(municipalitySort==="addUnknown")
-          return b.addUnknown/Math.max(b.total,1)-a.addUnknown/Math.max(a.total,1) || b.total-a.total;
-        const numerator = (r:typeof a) =>
-          municipalitySort==="high"?r.high:municipalitySort==="partial"?r.partial:r.low;
-        const difference = numerator(b)/Math.max(b.comparable,1)
-          -numerator(a)/Math.max(a.comparable,1);
-        return difference || b.comparable-a.comparable;
-      });
-    const stopAreaStats = new globalThis.Map<string,{gid:string;name:string|null;total:number;deviations:number;municipalities:Set<string>}>();
-    for(const c of data.cases){
-      for(const area of c.stop_areas??[]){
-        const row=stopAreaStats.get(area.gid)??{gid:area.gid,name:area.name,total:0,deviations:0,municipalities:new Set<string>()};
-        if(!row.name&&area.name)row.name=area.name;
-        row.total++;
-        if(isDeviationForMode(c,comparisonMode))row.deviations++;
-        for(const m of c.municipalities??[])row.municipalities.add(m.name);
-        stopAreaStats.set(area.gid,row);
-      }
-    }
-    const stopAreaRows=[...stopAreaStats.values()].filter(r=>r.total>=stopAreaMinCount).sort((a,b)=>{
-      if(stopAreaSort==='name')return (a.name??a.gid).localeCompare(b.name??b.gid,'sv');
-      if(stopAreaSort==='total')return b.total-a.total||a.gid.localeCompare(b.gid);
-      if(stopAreaSort==='share')return b.deviations/b.total-a.deviations/a.total||b.deviations-a.deviations;
-      return b.deviations-a.deviations||b.total-a.total;
-    });
+      openOverviewSelection({length:index,quality,comparable:true,comparison:comparisonMode});
+    const {municipalityStats,municipalityRows}=municipalityOverview(data.cases,municipalityMinCount,municipalitySort);
+    const {stopAreaStats,stopAreaRows}=stopAreaOverview(data.cases,comparisonMode,stopAreaMinCount,stopAreaSort);
     const unknownMunicipality = municipalityStats.get("Okänd kommun");
     const openMunicipality = (number:string,quality:string="ALL") =>
       openOverviewSelection({municipality:number,quality});
     return <>
-      <p className="overview-note">
-        Översikten visar statistik för hela analysunderlaget.
-        Klicka på ett nyckeltal, en kategori eller ett tabellvärde för att öppna
-        motsvarande sträckor i kartvyn. Tidigare filter ersätts av det nya urvalet.
-      </p>
       <div className="overview-kpis">
         <button type="button" className="overview-kpi overview-clickable" onClick={()=>openOverviewSelection()}><span>Alla gånglänkar</span><strong>{fmt(total)}</strong><small>Riktade GKM-länkar</small></button>
         <button type="button" className="overview-kpi overview-clickable" onClick={()=>openOverviewSelection({comparable:true})}><span>Jämförbar geometri</span><strong>{fmt(comparable)}</strong><small>{pct(comparable,total)} av samtliga</small></button>
@@ -826,19 +1593,8 @@ export default function App() {
        </section>
     </>;
   })()}
-</section><div className="map-view-container" hidden={activeView!=="map"}><main className={reviewPanelOpen?"":"review-collapsed"}><aside className="sidebar"><div className="route-list-section"><h2>Sträckor ({cases.length.toLocaleString("sv-SE")})</h2>
-<input className="case-search" type="search" aria-label="Sök sträcka" placeholder="Sök hållplatsnummer, GID eller case-ID…" value={caseQuery} onChange={e=>{setCaseQuery(e.target.value);setVisibleLimit(150);}}/>{caseQuery.trim()&&searchMatchCount>cases.length&&
-  <div className="hint" role="status">
-    Visar {cases.length.toLocaleString("sv-SE")} av {searchMatchCount.toLocaleString("sv-SE")} matchande sträckor.
-    Andra filter begränsar resultatet.
-    <button type="button" onClick={()=>{
-      const query=caseQuery;
-      clearAllFilters();
-      setCaseQuery(query);
-    }}>Rensa övriga filter</button>
-  </div>}
-
-<details className="sidebar-filters">
+</section><div className="map-view-container" hidden={activeView!=="map"}><main className={reviewPanelOpen?"":"review-collapsed"}><aside className="sidebar"><div className="route-list-section"><div role="group" aria-label="Analysvy" style={{display:'flex',gap:6,marginBottom:12}}><button type="button" aria-pressed={sidebarPerspective==='routes'} onClick={()=>setSidebarPerspective('routes')} style={{flex:1,fontWeight:sidebarPerspective==='routes'?700:400}}>Sträckor</button><button type="button" aria-pressed={sidebarPerspective==='areas'} onClick={()=>setSidebarPerspective('areas')} style={{flex:1,fontWeight:sidebarPerspective==='areas'?700:400}}>Områden</button></div>{sidebarPerspective==='areas'?<><h2>Hållplatsområden ({areaOptions.length.toLocaleString('sv-SE')})</h2><input className="case-search" type="search" aria-label="Sök hållplatsområde" placeholder="Sök områdesnamn eller GID…" value={areaQuery} onChange={e=>setAreaQuery(e.target.value)}/><details className="sidebar-filters"><summary>Filter och urval</summary><div className="sidebar-filter-content"><label><input type="checkbox" checked={areaDeviationOnly} onChange={e=>setAreaDeviationOnly(e.target.checked)}/> Endast områden med avvikande sträckor</label><label>Kvalitetskategori <select value={qualityFilter} onChange={e=>setQualityFilter(e.target.value)}><option value="ALL">Alla</option>{qualityOptions.map(o=><option key={o.value} value={o.value}>{o.label}</option>)}</select></label><button type="button" onClick={()=>{setAreaQuery('');setAreaDeviationOnly(false);setQualityFilter('ALL');}}>Rensa områdesfilter</button></div></details><p className="hint">Välj område för att visa GKM- och OTP-ruttningar tillsammans.</p><label>Hållplatsområde <select value={stopAreaSelected} onChange={e=>{setStopAreaSelected(e.target.value);setVisibleLimit(150);}}><option value="">Välj område</option>{areaOptions.map(a=><option key={a.gid} value={a.gid}>{a.name??a.gid} ({a.gid}), {a.cases.length} sträckor</option>)}</select></label>{stopAreaSelected&&<><p>{(data?.cases??[]).filter(c=>c.stop_areas?.some(a=>a.gid===stopAreaSelected)).length} förbindelser kopplade till området.</p><button type="button" onClick={()=>{setSidebarPerspective('routes');setCaseQuery('');}}>Visa områdets sträckor</button></>}</>:<><h2>Sträckor ({cases.length.toLocaleString("sv-SE")})</h2>
+<input className="case-search" type="search" aria-label="Sök sträcka" placeholder="Sök GID, case-ID eller kandidat-ID…" value={caseQuery} onChange={e=>{setCaseQuery(e.target.value);setVisibleLimit(150);}}/><details className="sidebar-filters">
   <summary>Filter och urval
     {activeFilterCount>0&&<span className="active-filter-count">({activeFilterCount})</span>}
   </summary>
@@ -892,29 +1648,7 @@ export default function App() {
         </div>
         <small>{cases.length.toLocaleString("sv-SE")} matchande sträckor</small>
       </div>}
-
-<label htmlFor="cluster-select">Granskningskluster</label><select id="cluster-select" value={clusterId} disabled={!clusters.length} onChange={e=>{
-  setClusterId(e.target.value);
-  setStopAreaSelected('');
-  setDeviationsOnly(false);
-  setVisibleLimit(150);
-  const nextCluster=clusters.find(c=>c.cluster_id===e.target.value);
-  const nextIds=nextCluster?new Set(nextCluster.case_ids):null;
-  const query=caseQuery.trim().toLocaleLowerCase("sv");
-  const first=data?.cases.find(c=>
-    (!nextIds||nextIds.has(c.case_id))&&
-    municipalityMatches(c)&&
-    addMatches(c)&&
-    qualityMatches(c)&&
-    lengthMatches(c)&&
-    (!comparableOnly||isComparable(c))&&
-    (filter==='ALL'||classifyCase(c)===filter)&&
-    (!query||[c.start_gid,c.end_gid,c.case_id].some(v=>
-      String(v??"").toLocaleLowerCase("sv").includes(query)
-    ))
-  );
-  setSelected(first?.case_id??"");
-}}><option value="">Alla gånglänkar</option>{clusters.map(c=><option key={c.cluster_id} value={c.cluster_id}>{c.cluster_id} · {clusterMatchCounts[c.cluster_id]??0} av {c.directed_cases} matchar · {c.add_cases} ADD · max {c.max_saved_m} m</option>)}</select>{clusterId&&<label><input type="checkbox" checked={showClusterAll} onChange={e=>setShowClusterAll(e.target.checked)}/> Visa hela klustret på kartan</label>}{clusterId&&showClusterAll&&<p className="hint" role="status">Kartan visar hela klustret ({clusters.find(c=>c.cluster_id===clusterId)?.directed_cases??0} sträckor). Av dessa matchar {clusterMatchCounts[clusterId]??0} de övriga filtren. Resultatlistan visar endast matchande sträckor.</p>}{!clusters.length&&<p className="hint">Klusterfil saknas. Kör analysskriptet för kluster igen.</p>}<label htmlFor="add-filter">ADD-länk i GKM-sträckan</label><select id="add-filter" value={addFilter} disabled={!hasAddData} onChange={e=>setAddFilter(e.target.value as "all"|"yes"|"no")}><option value="all">Alla</option><option value="yes">Ja</option><option value="no">Nej</option><option value="unknown">Okänd, GKM-geometri saknas</option></select>{!hasAddData&&<p className="hint">ADD-klassning saknas i exporten. Filtret aktiveras när underlaget kompletterats.</p>}<label htmlFor="municipality-search">Kommuner {municipalitiesSelected.length?(`(${municipalitiesSelected.length} valda)`):'(alla)'}</label><input id="municipality-search" type="search" placeholder="Sök kommun…" value={municipalityQuery} onChange={e=>setMunicipalityQuery(e.target.value)}/><div className="municipality-actions"><button type="button" onClick={()=>setMunicipalitiesSelected([])}>Alla kommuner</button><button type="button" onClick={()=>setMunicipalitiesSelected(municipalities.filter(([,name])=>name.toLocaleLowerCase('sv').includes(municipalityQuery.toLocaleLowerCase('sv'))).map(([number])=>number))}>Välj visade</button></div><div className="municipality-options" role="group" aria-label="Välj kommuner">{municipalities.filter(([,name])=>name.toLocaleLowerCase('sv').includes(municipalityQuery.toLocaleLowerCase('sv'))).map(([number,name])=><label key={number}><input type="checkbox" checked={municipalitiesSelected.includes(number)} onChange={e=>setMunicipalitiesSelected(prev=>e.target.checked?[...prev,number]:prev.filter(x=>x!==number))}/>{name} ({municipalityCounts[number]??0})</label>)}{(!municipalityQuery||'okänd kommun'.includes(municipalityQuery.toLocaleLowerCase('sv')))&&<label><input type="checkbox" checked={municipalitiesSelected.includes('UNKNOWN')} onChange={e=>setMunicipalitiesSelected(prev=>e.target.checked?[...prev,'UNKNOWN']:prev.filter(x=>x!=='UNKNOWN'))}/>Okänd kommun ({municipalityCounts.UNKNOWN??0})</label>}</div><label><input type="checkbox" checked={comparableOnly}
+<label htmlFor="cluster-select">Granskningskluster</label><select id="cluster-select" value={clusterId} disabled={!clusters.length} onChange={e=>{setClusterId(e.target.value);setFilter('ALL');setAddFilter('all');setMunicipalitiesSelected([]);setStopAreaSelected('');setDeviationsOnly(false);setVisibleLimit(150);const first=clusters.find(c=>c.cluster_id===e.target.value)?.case_ids[0];if(first)setSelected(first);}}><option value="">Alla gånglänkar</option>{clusters.map(c=><option key={c.cluster_id} value={c.cluster_id}>{c.cluster_id} · {c.directed_cases} fall · {c.add_cases} ADD · max {c.max_saved_m} m</option>)}</select>{clusterId&&<label><input type="checkbox" checked={showClusterAll} onChange={e=>setShowClusterAll(e.target.checked)}/> Visa hela klustret på kartan</label>}{!clusters.length&&<p className="hint">Klusterfil saknas. Kör analysskriptet för kluster igen.</p>}<label htmlFor="add-filter">ADD-länk i GKM-sträckan</label><select id="add-filter" value={addFilter} disabled={!hasAddData} onChange={e=>setAddFilter(e.target.value as "all"|"yes"|"no")}><option value="all">Alla</option><option value="yes">Ja</option><option value="no">Nej</option><option value="unknown">Okänd, GKM-geometri saknas</option></select>{!hasAddData&&<p className="hint">ADD-klassning saknas i exporten. Filtret aktiveras när underlaget kompletterats.</p>}<label htmlFor="municipality-search">Kommuner {municipalitiesSelected.length?(`(${municipalitiesSelected.length} valda)`):'(alla)'}</label><input id="municipality-search" type="search" placeholder="Sök kommun…" value={municipalityQuery} onChange={e=>setMunicipalityQuery(e.target.value)}/><div className="municipality-actions"><button type="button" onClick={()=>setMunicipalitiesSelected([])}>Alla kommuner</button><button type="button" onClick={()=>setMunicipalitiesSelected(municipalities.filter(([,name])=>name.toLocaleLowerCase('sv').includes(municipalityQuery.toLocaleLowerCase('sv'))).map(([number])=>number))}>Välj visade</button></div><div className="municipality-options" role="group" aria-label="Välj kommuner">{municipalities.filter(([,name])=>name.toLocaleLowerCase('sv').includes(municipalityQuery.toLocaleLowerCase('sv'))).map(([number,name])=><label key={number}><input type="checkbox" checked={municipalitiesSelected.includes(number)} onChange={e=>setMunicipalitiesSelected(prev=>e.target.checked?[...prev,number]:prev.filter(x=>x!==number))}/>{name} ({municipalityCounts[number]??0})</label>)}{(!municipalityQuery||'okänd kommun'.includes(municipalityQuery.toLocaleLowerCase('sv')))&&<label><input type="checkbox" checked={municipalitiesSelected.includes('UNKNOWN')} onChange={e=>setMunicipalitiesSelected(prev=>e.target.checked?[...prev,'UNKNOWN']:prev.filter(x=>x!=='UNKNOWN'))}/>Okänd kommun ({municipalityCounts.UNKNOWN??0})</label>}</div><label><input type="checkbox" checked={comparableOnly}
       onChange={e=>{setComparableOnly(e.target.checked);setVisibleLimit(150);}}/>
       Endast geometriskt jämförbara</label>
     <label htmlFor="length-range-filter">Längdkvot OTP/GKM</label>
@@ -927,40 +1661,36 @@ export default function App() {
       Aktivt längdurval: {lengthRanges[lengthRange].label}.
       <button type="button" onClick={()=>{setLengthRange(null);setVisibleLimit(150);}}> Rensa längdurval</button>
     </p>}
-    <label htmlFor="quality-filter">Geometrisk överensstämmelse GKM–OTP</label><select id="quality-filter" value={qualityFilter} onChange={e=>{setQualityFilter(e.target.value);setVisibleLimit(150);}}>{qualityOptions.map(option=><option key={option.value} value={option.value}>{option.label}</option>)}</select><p className="hint">Låg överensstämmelse betyder att OTP:s vägval skiljer sig från GKM, inte att GKM är fel.</p><label htmlFor="severity">Visa fall</label><select id="severity" value={filter} onChange={e=>{const value=e.target.value;setFilter(value);setVisibleLimit(150);const first=data?.cases.find(c=>municipalityMatches(c)&&addMatches(c)&&(value==="ALL"||classifyCase(c)===value));setSelected(first?.case_id??"");}}>{categoryOptions.map(option=><option key={option.value} value={option.value}>{categoryLabel(option.value)} ({counts[option.value]??0})</option>)}</select><div className="filter-counts">{categoryOptions.map(option=><button key={option.value} type="button" className={"filter-count "+(filter===option.value?"active":"")} onClick={()=>{setFilter(option.value);setVisibleLimit(150);const first=data?.cases.find(c=>municipalityMatches(c)&&addMatches(c)&&(option.value==="ALL"||classifyCase(c)===option.value));setSelected(first?.case_id??"");}}><span>{categoryLabel(option.value)}</span><strong>{(counts[option.value]??0).toLocaleString("sv-SE")}</strong></button>)}</div></div></details><div className="case-list">{!data?.category_counts&&<p className="hint">Visar endast granskningsurvalet. Kör exporten för alla gånglänkar för korrekta totaler.</p>}{cases.slice(0,visibleLimit).map(c=><div key={c.case_id} className={'case '+(c.case_id===selected?'active':'')}><div className="case-select" role="button" tabIndex={0} onClick={()=>setSelected(c.case_id)} onKeyDown={e=>{if(e.target===e.currentTarget&&(e.key==="Enter"||e.key===" ")){e.preventDefault();setSelected(c.case_id);}}}><span className="case-endpoint-row" style={{alignItems:'flex-start',gap:8}}><span className="case-endpoint-marker start" title="Startpunkt" aria-label="Startpunkt"><StartSymbol /></span><span style={{flex:'1 1 auto',minWidth:0,display:'flex',flexDirection:'column',gap:2}}><strong style={{fontSize:12,lineHeight:1.35,overflowWrap:'anywhere'}} title={stopLabel(c.start_stop_point,c.start_gid)}>{c.start_stop_point?.name || `start_gid ${c.start_gid}`}</strong><span style={{display:'flex',alignItems:'center',gap:5,flexWrap:'wrap',fontSize:11,lineHeight:1.3,color:'#475467'}}><span>{c.start_stop_point?.number || 'Nummer saknas'}{c.start_stop_point?.designation ? ` · läge ${c.start_stop_point.designation}` : ''}{stopSourceLabel(c.start_stop_point) ? ` · ${stopSourceLabel(c.start_stop_point)}` : ''}</span>{c.start_stop_point?.number && <button type="button" className="case-copy-icon" style={{fontSize:11,padding:'1px 4px',border:'1px solid #d0d5dd',borderRadius:4}} aria-label="Kopiera hållplatsnummer" title={`Kopiera hållplatsnummer: ${c.start_stop_point.number}`} onClick={async(e)=>{e.stopPropagation();try{await navigator.clipboard.writeText(String(c.start_stop_point?.number));setCopiedId(`${c.case_id}:start-nummer`);}catch{window.prompt('Kopiera hållplatsnummer:',String(c.start_stop_point?.number));}}}>{copiedId===`${c.case_id}:start-nummer`?'✓':'⧉'} nr</button>}<button type="button" className="case-copy-icon" style={{fontSize:11,padding:'1px 4px',border:'1px solid #d0d5dd',borderRadius:4}} aria-label="Kopiera start-GID" title={`Kopiera start-GID: ${c.start_gid}`} onClick={async(e)=>{e.stopPropagation();try{await navigator.clipboard.writeText(String(c.start_gid));setCopiedId(`${c.case_id}:start_gidKEY`);}catch{window.prompt('Kopiera GID:',String(c.start_gid));}}}>{copiedId===`${c.case_id}:start_gidKEY`?'✓':'⧉'} GID</button></span></span></span><span className="case-endpoint-row" style={{alignItems:'flex-start',gap:8}}><span className="case-endpoint-marker end" title="Slutpunkt" aria-label="Slutpunkt">⚑</span><span style={{flex:'1 1 auto',minWidth:0,display:'flex',flexDirection:'column',gap:2}}><strong style={{fontSize:12,lineHeight:1.35,overflowWrap:'anywhere'}} title={stopLabel(c.end_stop_point,c.end_gid)}>{c.end_stop_point?.name || `end_gid ${c.end_gid}`}</strong><span style={{display:'flex',alignItems:'center',gap:5,flexWrap:'wrap',fontSize:11,lineHeight:1.3,color:'#475467'}}><span>{c.end_stop_point?.number || 'Nummer saknas'}{c.end_stop_point?.designation ? ` · läge ${c.end_stop_point.designation}` : ''}{stopSourceLabel(c.end_stop_point) ? ` · ${stopSourceLabel(c.end_stop_point)}` : ''}</span>{c.end_stop_point?.number && <button type="button" className="case-copy-icon" style={{fontSize:11,padding:'1px 4px',border:'1px solid #d0d5dd',borderRadius:4}} aria-label="Kopiera hållplatsnummer" title={`Kopiera hållplatsnummer: ${c.end_stop_point.number}`} onClick={async(e)=>{e.stopPropagation();try{await navigator.clipboard.writeText(String(c.end_stop_point?.number));setCopiedId(`${c.case_id}:end-nummer`);}catch{window.prompt('Kopiera hållplatsnummer:',String(c.end_stop_point?.number));}}}>{copiedId===`${c.case_id}:end-nummer`?'✓':'⧉'} nr</button>}<button type="button" className="case-copy-icon" style={{fontSize:11,padding:'1px 4px',border:'1px solid #d0d5dd',borderRadius:4}} aria-label="Kopiera end-GID" title={`Kopiera end-GID: ${c.end_gid}`} onClick={async(e)=>{e.stopPropagation();try{await navigator.clipboard.writeText(String(c.end_gid));setCopiedId(`${c.case_id}:end_gidKEY`);}catch{window.prompt('Kopiera GID:',String(c.end_gid));}}}>{copiedId===`${c.case_id}:end_gidKEY`?'✓':'⧉'} GID</button></span></span></span><span className="case-municipality">{c.municipalities?.map(m=>m.name).join(", ")||"Okänd kommun"}</span><span className="case-quality">{qualityLabel(c.quality_category)}</span><span className="case-distances">GKM {metricFor(c,comparisonMode==="distance"?"gkm_distance_m":"duration_seconds")?.toLocaleString("sv-SE",{maximumFractionDigits:1})??"–"} {comparisonMode==="distance"?"m":"s"} · OTP {metricFor(c,comparisonMode==="distance"?"otp_distance_m":"otp_duration_s")?.toLocaleString("sv-SE",{maximumFractionDigits:1})??"–"} {comparisonMode==="distance"?"m":"s"}</span><span className="case-comparison">{comparisonFor(c)}</span><span className="case-id-row"><small className="case-id" title={c.case_id}>{c.case_id}</small><button type="button" className="case-copy-icon" title={`Kopiera Case-ID: ${c.case_id}`} aria-label={`Kopiera Case-ID: ${c.case_id}`} onClick={async(e)=>{e.stopPropagation();try{await navigator.clipboard.writeText(String(c.case_id));setCopiedId(`${c.case_id}:Case-ID`);}catch{window.prompt("Kopiera ID:",String(c.case_id));}}}>{copiedId===`${c.case_id}:Case-ID`?"✓":"⧉"}</button></span>{reviews[c.case_id]?.decision&&<span className="done">Bedömd</span>}</div></div>)}{cases.length>visibleLimit&&<button className="case" onClick={()=>setVisibleLimit(n=>n+150)}>Visa fler ({(cases.length-visibleLimit).toLocaleString("sv-SE")} återstår)</button>}</div></div></aside><section className="map-panel"><div ref={mapNode} className="map"/>
-<details className="map-key" aria-label="Karta och lager" open>
-  <summary>Karta och lager</summary>
-  <label className="map-key-layer"><input type="checkbox" checked={showGkm} onChange={e=>setShowGkm(e.target.checked)}/><span className="map-key-line gkm"/>GKM-gånglänk</label>
-  <label className="map-key-layer"><input type="checkbox" checked={showOtp} onChange={e=>setShowOtp(e.target.checked)}/><span className="map-key-line otp"/>OTP-rutt</label>
-  <label className="map-key-layer"><input type="checkbox" checked={showAdd} disabled={!data?.add} onChange={e=>setShowAdd(e.target.checked)}/><span className={`map-key-line ${addGeometryMode==="source"?"add-source":"add-overlap"}`}/>ADD-geometri</label>
-  <label className="map-key-layer"><input type="checkbox" checked={showPoints} onChange={e=>setShowPoints(e.target.checked)}/><span className="map-key-point start" title="Startpunkt"><StartSymbol /></span><span className="map-key-point end" title="Slutpunkt">⚑</span>Startpunkt / slutpunkt</label>
-  <details className="map-key-settings">
-    <summary>Fler kartinställningar</summary>
-    <label>Bakgrundskarta
-      <select aria-label="Bakgrundskarta" value={baseMap} onChange={e=>setBaseMap(e.target.value as "osm"|"aerial")}>
-        <option value="osm">OpenStreetMap</option>
-        <option value="aerial">Flygfoto (Esri)</option>
-      </select>
-    </label>
-    <label>ADD-geometri
-      <select aria-label="ADD-geometri" value={addGeometryMode} disabled={!data?.add||!showAdd} onChange={e=>setAddGeometryMode(e.target.value as "overlap"|"source"|"both")}>
-        <option value="overlap">Matchad ADD-del</option>
-        <option value="source">Hela ADD-objekt</option>
-        <option value="both">Båda ADD-geometrierna</option>
-      </select>
-    </label>
-    {showAdd&&data?.add&&
-      <div className="map-key-add-explanation">
-        {(addGeometryMode==="overlap"||addGeometryMode==="both")&&<div><span className="map-key-line add-overlap"/>Matchad ADD-del</div>}
-        {(addGeometryMode==="source"||addGeometryMode==="both")&&<div><span className="map-key-line add-source"/>Hela ADD-objekt</div>}
-      </div>}
-  </details>
-</details><div ref={popupNode} className="point-popup">{pointInfo&&<><strong>{pointInfo.role}</strong><div>{pointInfo.name ? `${pointInfo.name}${pointInfo.stop_area_number ? ` (${pointInfo.stop_area_number})` : ""}${pointInfo.designation ? `, läge ${pointInfo.designation}` : ""}` : `GID ${pointInfo.id}`}</div><div>GID: {pointInfo.id}</div>{pointInfo.source==="historical"&&<small>Historisk uppgift</small>}{(pointInfo.source==="gid_only"||!pointInfo.name)&&<small>Ej identifierat</small>}<small>Position från OTP:s analysunderlag</small></>}</div>{error&&<div className="notice">{error}</div>}</section>{!reviewPanelOpen&&<button type="button" className="review-open-button" onClick={()=>setReviewPanelOpen(true)} aria-label="Visa detaljpanelen">← Visa detaljer</button>}<aside className="review" hidden={!reviewPanelOpen}><div className="review-heading"><div className="eyebrow">Granskning</div><button type="button" className="review-close-button" onClick={()=>setReviewPanelOpen(false)} aria-label="Dölj detaljpanelen" title="Dölj detaljpanelen">✕</button></div><div className="review-tabs" role="tablist" aria-label="Detaljpanel"><button role="tab" aria-selected={tab==="information"} className={tab==="information"?"active":""} onClick={()=>setTab("information")}>Information</button><button role="tab" aria-selected={tab==="comparison"} className={tab==="comparison"?"active":""} onClick={()=>setTab("comparison")}>Jämförelse</button><button role="tab" aria-selected={tab==="review"} className={tab==="review"?"active":""} onClick={()=>setTab("review")}>Bedömning</button></div>{tab==="information"&&<div><h2>{inspected==="stop"?"Hållplatsläge":inspected==="gkm"?"GKM-gånglänk":inspected==="otp"?"OTP-rutt":"Klicka på kartan"}</h2>{inspected==="stop"&&<>{detail("Hållplats",pointInfo?.name)}{detail("Hållplatsnummer",pointInfo?.stop_area_number)}{detail("Lägesbeteckning",pointInfo?.designation)}{detail("GID",pointInfo?.id)}{detail("Roll",pointInfo?.role)}{pointInfo?.source==="historical"&&<p className="hint">Historisk uppgift – innebär inte att läget är aktuellt.</p>}{(pointInfo?.source==="gid_only"||!pointInfo?.name)&&<p className="hint">Ej identifierat. Läget kan vara indraget.</p>}</>}{(inspected==="gkm"||inspected==="otp")&&<>{detail("Från GID",selectedCase?.start_gid)}{detail("Till GID",selectedCase?.end_gid)}{Object.entries(selectedProperties??{}).filter(([key])=>key!=="case_id").map(([key,value])=><div key={key}>{detail(key,value)}</div>)}<p className="hint">Hastighet, tid och giltighet behöver tillföras från källdata.</p></>}</div>}{tab==="comparison"&&<div><h2>Jämförelse</h2>{detail("Från GID",selectedCase?.start_gid)}{detail("Till GID",selectedCase?.end_gid)}{detail("GKM",metricFormat(gkmValue))}{detail("OTP",metricFormat(otpValue))}{detail("Skillnad (OTP − GKM)",metricDifference===null?'Ej tillgängligt':(metricDifference>0?'+':'')+metricFormat(metricDifference<0?-metricDifference:metricDifference)+(metricDifference<0?(comparisonMode==='time'?' snabbare':' kortare'):'')+(metricDifference>0?(comparisonMode==='time'?' långsammare':' längre'):''))}{detail("Skillnad i procent",metricPercent===null?'Ej tillgängligt':(metricPercent>0?'+':'')+metricPercent.toLocaleString('sv-SE',{maximumFractionDigits:1})+' %')}<h3>Geometrisk överensstämmelse</h3>
+    <label htmlFor="quality-filter">Geometrisk överensstämmelse GKM–OTP</label><select id="quality-filter" value={qualityFilter} onChange={e=>{setQualityFilter(e.target.value);setVisibleLimit(150);}}>{qualityOptions.map(option=><option key={option.value} value={option.value}>{option.label}</option>)}</select><p className="hint">Låg överensstämmelse betyder att OTP:s vägval skiljer sig från GKM, inte att GKM är fel.</p><label htmlFor="severity">Visa fall</label><select id="severity" value={filter} onChange={e=>{const value=e.target.value;setFilter(value);setVisibleLimit(150);const first=data?.cases.find(c=>municipalityMatches(c)&&addMatches(c)&&(value==="ALL"||classifyCase(c)===value));setSelected(first?.case_id??"");}}>{categoryOptions.map(option=><option key={option.value} value={option.value}>{categoryLabel(option.value)} ({counts[option.value]??0})</option>)}</select><div className="filter-counts">{categoryOptions.map(option=><button key={option.value} type="button" className={"filter-count "+(filter===option.value?"active":"")} onClick={()=>{setFilter(option.value);setVisibleLimit(150);const first=data?.cases.find(c=>municipalityMatches(c)&&addMatches(c)&&(option.value==="ALL"||classifyCase(c)===option.value));setSelected(first?.case_id??"");}}><span>{categoryLabel(option.value)}</span><strong>{(counts[option.value]??0).toLocaleString("sv-SE")}</strong></button>)}</div></div></details><div className="case-list">{!data?.category_counts&&<p className="hint">Visar endast granskningsurvalet. Kör exporten för alla gånglänkar för korrekta totaler.</p>}{cases.slice(0,visibleLimit).map(c=><div key={c.case_id} className={'case '+(c.case_id===selected?'active':'')}><div className="case-select" role="button" tabIndex={0} onClick={()=>selectReviewCase(c.case_id)} onKeyDown={e=>{if(e.target===e.currentTarget&&(e.key==="Enter"||e.key===" ")){e.preventDefault();selectReviewCase(c.case_id);}}}><span className="case-endpoint-row"><span className="case-endpoint-value" title={String(c.start_gid)}>{c.start_gid}</span><button type="button" className="case-copy-icon" title={`Kopiera Start-GID: ${c.start_gid}`} aria-label={`Kopiera Start-GID: ${c.start_gid}`} onClick={async(e)=>{e.stopPropagation();try{await navigator.clipboard.writeText(String(c.start_gid));setCopiedId(`${c.case_id}:Start-GID`);}catch{window.prompt("Kopiera ID:",String(c.start_gid));}}}>{copiedId===`${c.case_id}:Start-GID`?"✓":"⧉"}</button><span className="case-arrow">→</span><span className="case-endpoint-value" title={String(c.end_gid)}>{c.end_gid}</span><button type="button" className="case-copy-icon" title={`Kopiera Slut-GID: ${c.end_gid}`} aria-label={`Kopiera Slut-GID: ${c.end_gid}`} onClick={async(e)=>{e.stopPropagation();try{await navigator.clipboard.writeText(String(c.end_gid));setCopiedId(`${c.case_id}:Slut-GID`);}catch{window.prompt("Kopiera ID:",String(c.end_gid));}}}>{copiedId===`${c.case_id}:Slut-GID`?"✓":"⧉"}</button></span><span className="case-municipality">{c.municipalities?.map(m=>m.name).join(", ")||"Okänd kommun"}</span><span className="case-quality">{qualityLabel(c.quality_category)}</span><span className="case-distances">GKM {metricFor(c,comparisonMode==="distance"?"gkm_distance_m":"duration_seconds")?.toLocaleString("sv-SE",{maximumFractionDigits:1})??"–"} {comparisonMode==="distance"?"m":"s"} · OTP {metricFor(c,comparisonMode==="distance"?"otp_distance_m":"otp_duration_s")?.toLocaleString("sv-SE",{maximumFractionDigits:1})??"–"} {comparisonMode==="distance"?"m":"s"}</span><span className="case-comparison">{comparisonFor(c)}</span><span className="case-id-row"><small className="case-id" title={c.case_id}>{c.case_id}</small><button type="button" className="case-copy-icon" title={`Kopiera Case-ID: ${c.case_id}`} aria-label={`Kopiera Case-ID: ${c.case_id}`} onClick={async(e)=>{e.stopPropagation();try{await navigator.clipboard.writeText(String(c.case_id));setCopiedId(`${c.case_id}:Case-ID`);}catch{window.prompt("Kopiera ID:",String(c.case_id));}}}>{copiedId===`${c.case_id}:Case-ID`?"✓":"⧉"}</button></span>{(()=>{const entries=Object.values(osmQueue).filter(e=>e.caseId===c.case_id);const latest=entries.sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))[0];return latest?<span className="done">{latest.status==='approved'?'Godkänd':latest.status==='rejected'?'Avvisad':'Påbörjad'}</span>:null;})()}</div></div>)}{cases.length>visibleLimit&&<button className="case" onClick={()=>setVisibleLimit(n=>n+150)}>Visa fler ({(cases.length-visibleLimit).toLocaleString("sv-SE")} återstår)</button>}</div></>}</div></aside><section className="map-panel"><details className="map-layers" style={{background:"#ffffff",border:"1px solid #d1d5db",borderRadius:8,boxShadow:"0 4px 16px rgba(0,0,0,0.14)",maxHeight:"75vh",overflowY:"auto",boxSizing:"border-box"}}><summary>Kartlager</summary><div style={{padding:"12px 14px"}}><div className="map-toolbar"><label className="basemap-label">Bakgrundskarta <select aria-label="Bakgrundskarta" value={baseMap} onChange={e=>setBaseMap(e.target.value as "osm"|"aerial")}><option value="osm">OpenStreetMap</option><option value="aerial">Flygfoto (Esri)</option></select></label><label><input type="checkbox" checked={showGkm} onChange={e=>setShowGkm(e.target.checked)}/> <span className="legend blue"/> GKM</label><label><input type="checkbox" checked={showOtp} onChange={e=>setShowOtp(e.target.checked)}/> <span className="legend orange"/> OTP</label><label><input type="checkbox" checked={showAdd} disabled={!data?.add} onChange={e=>setShowAdd(e.target.checked)}/> <span className="legend" style={{background:'#a21caf'}}/> ADD</label><select aria-label="ADD-geometri" value={addGeometryMode} disabled={!data?.add||!showAdd} onChange={e=>setAddGeometryMode(e.target.value as "overlap"|"source"|"both")}><option value="overlap">Matchad ADD-del</option><option value="source">Hela ADD-objekt</option><option value="both">Båda ADD-geometrierna</option></select><label><input type="checkbox" checked={showOsmNodes||editingOsmAnchors} disabled={editingOsmAnchors} onChange={e=>setShowOsmNodes(e.target.checked)}/> <span style={{display:'inline-block',width:9,height:9,borderRadius:'50%',background:'#fff',border:'1.5px solid #475569'}}/> OSM-noder</label><label><input type="checkbox" checked={showPoints} onChange={e=>setShowPoints(e.target.checked)}/> <span className="legend point" style={sidebarPerspective==='areas'?{background:mapColors.areaStop,borderColor:mapColors.areaStop}:undefined}/> Hållplatslägen</label><label><input type="checkbox" checked={showDivergences} onChange={e=>setShowDivergences(e.target.checked)}/> <span className="legend" style={{background:'#7c3aed',borderColor:'#7c3aed'}}/> Avvikelsekandidater</label></div><div style={{borderTop:'1px solid #ddd',marginTop:10,paddingTop:10,fontSize:12}}><strong>Teckenförklaring, analys och OSM-förslag</strong><div style={{display:'grid',gridTemplateColumns:'22px 1fr',gap:'6px 8px',alignItems:'center',marginTop:8}}>
+{sidebarPerspective==='areas'?<><span style={{background:mapColors.areaStop,color:'#fff',borderRadius:'50%',textAlign:'center',fontWeight:700}}>A</span><span>Officiell hållplatslägesbeteckning</span></>:<><span style={{background:'#15803d',color:'#fff',borderRadius:'50%',textAlign:'center',fontWeight:700}}>I</span><span>Ingång i analysunderlaget</span>
+<span style={{background:'#b91c1c',color:'#fff',borderRadius:'50%',textAlign:'center',fontWeight:700}}>U</span><span>Utgång i analysunderlaget</span>
+<span style={{background:'#6d28d9',color:'#fff',borderRadius:'50%',textAlign:'center',fontWeight:700}}>K</span><span>Centrum i analysunderlaget</span>
+<span style={{height:0,borderTop:'5px solid #e11d48'}}/><span>Vald avvikelsekandidat (rödrosa)</span>
+<span style={{height:0,borderTop:'5px solid #a855f7'}}/><span>Övrig avvikelsekandidat (lila)</span></>}
+<span style={{height:0,borderTop:'5px solid #16a34a'}}/><span>Möjlig saknad OSM-sträcka från GKM (grön)</span>
+<span style={{height:0,borderTop:'3px dashed #f59e0b'}}/><span>Föreslagen OSM-anslutning (orange streckad)</span>
+{[['#027a48','Anslutning till befintlig OSM-nod'],['#f59e0b','Ny anslutningsnod på OSM-väg'],['#b91c1c','Anslutning saknar väg']].map(([color,label])=><Fragment key={label}><span style={{width:14,height:14,borderRadius:'50%',background:color,border:'2px solid white',boxShadow:'0 0 0 1px '+color,justifySelf:'center'}}/><span>{label}</span></Fragment>)}<span style={{width:8,height:8,borderRadius:'50%',background:'white',border:'1.5px solid #475569',justifySelf:'center'}}/><span>Befintlig OSM-nod</span>
+<span style={{height:0,borderTop:'4px dashed #0891b2'}}/><span>Förslag med anslutningar (blågrön streckad)</span>
+<span style={{height:0,borderTop:'6px dashed '+mapColors.draft,boxShadow:'0 -2px 0 white, 0 2px 0 white'}}/><span>Redigerbart OSM-utkast (rödrosa streckad, vit kontur)</span>
+<span style={{height:0,borderTop:'5px solid '+mapColors.addOverlap}}/><span>Matchad ADD-geometri</span>
+<span style={{height:0,borderTop:'3px dashed '+mapColors.addSource}}/><span>Ursprunglig ADD-geometri</span>
+{sidebarPerspective==='areas'&&<><span style={{height:0,borderTop:'5px solid '+mapColors.corridor}}/><span>Representativ områdeskorridor</span>
+<span style={{height:0,borderTop:'5px solid '+mapColors.selectedCorridor,boxShadow:'0 -2px 0 '+mapColors.selectionOutline+', 0 2px 0 '+mapColors.selectionOutline}}/><span>Vald områdeskorridor</span>
+<span style={{height:0,borderTop:'5px solid '+mapColors.secondaryCorridor}}/><span>Sekundär korridor vid sammanslagning</span>
+<span style={{height:0,borderTop:'5px dashed '+mapColors.mergePreview}}/><span>Förhandsvisning av sammanslagning</span></>}
+</div><p className="hint">Färgerna beskriver analys och förslag, inte godkända OSM-ändringar.</p></div></div></details><div ref={mapNode} className="map"/><div ref={popupNode} className="point-popup">{pointInfo&&<><strong>{pointInfo.role}</strong><div>StopPoint-ID: {pointInfo.id}</div><small>Position från OTP:s analysunderlag</small></>}</div>{error&&<div className="notice">{error}</div>}</section>{!reviewPanelOpen&&<button type="button" className="review-open-button" onClick={()=>setReviewPanelOpen(true)} aria-label="Visa detaljpanelen">← Visa detaljer</button>}<aside className="review" hidden={!reviewPanelOpen}><div className="review-heading"><div className="eyebrow">Granskning</div><button type="button" className="review-close-button" onClick={()=>setReviewPanelOpen(false)} aria-label="Dölj detaljpanelen" title="Dölj detaljpanelen">✕</button></div><div className="review-tabs" role="tablist" aria-label="Detaljpanel"><button role="tab" aria-selected={tab==="information"} className={tab==="information"?"active":""} onClick={()=>setTab("information")}>Information</button><button role="tab" aria-selected={tab==="comparison"} className={tab==="comparison"?"active":""} onClick={()=>setTab("comparison")}>Jämförelse</button><button role="tab" aria-selected={tab==="osm"} className={tab==="osm"?"active":""} onClick={()=>setTab("osm")}>OSM-ändring</button></div>{tab==="osm"&&<div><h2>OSM-ändring</h2>{sidebarPerspective==='areas'?<section><h3>Områdesanalys</h3><p className="hint">Analysera alla GKM-förbindelser i valt hållplatsområde gemensamt mot OSM. Resultaten är preliminära tills överlappande segment har slagits samman.</p><button type="button" disabled={osmAnalysisBusy||!stopAreaSelected} onClick={()=>{void analyzeStopAreaOsm();}}>{osmAnalysisBusy?'Analyserar...':'Hitta saknade OSM-sträckor i området'}</button>{osmAnalysisSummary&&<p className="hint" role="status">{osmAnalysisSummary}</p>}{osmCandidates.length>0&&<><p className="hint">Välj en representativ korridor för att granska geometrin. Utkastet är inte en verifierad OSM-anslutning och ska inte exporteras innan anslutningsnoderna har kontrollerats.</p><p className="hint">Granskning: {osmCandidates.filter((_,i)=>mergedAway[i]===undefined&&!areaCorridorDecisions[i]).length} ej granskade, {osmCandidates.filter((_,i)=>areaCorridorDecisions[i]==='keep').length} behållna, {osmCandidates.filter((_,i)=>areaCorridorDecisions[i]==='reject').length} avfärdade.</p><button type="button" disabled={!bulkPending.length||!bulkIndices.some(i=>areaCorridorDecisions[i]==='keep')||(draftAreaCorridor!==null&&bulkPending.includes(draftAreaCorridor))} onClick={dismissRemaining}>Avfärda övriga korridorer ({bulkPending.length})</button>{draftAreaCorridor!==null&&bulkPending.includes(draftAreaCorridor)&&<p className="hint">Markera korridoren som redigeras som behållen innan massavfärdning.</p>}{bulkDismissed.length>0&&<button type="button" onClick={undoBulkDismiss}>Ångra massavfärdning</button>}<section><h4>Exportera OSM-ändringar för området</h4><p>{currentAreaExportIds.length} godkända för export.</p><button type="button" disabled={!currentAreaExportIds.length} onClick={()=>{void exportOsmChange(currentAreaExportIds,stopAreaSelected);}}>Exportera {currentAreaExportIds.length} godkända korridorer (.osc)</button>{queueExportStatus&&<p role="status">{queueExportStatus}</p>}</section><label><input type="checkbox" checked={showRejectedCorridors} onChange={event=>setShowRejectedCorridors(event.target.checked)}/> Visa även avfärdade korridorer</label><label htmlFor="area-corridor-select">Turkos korridor</label><select id="area-corridor-select" value={activeOsmCandidate??''} onChange={event=>setActiveOsmCandidate(event.target.value===''?null:Number(event.target.value))}><option value="">Välj korridor</option>{osmCandidates.map((candidate,index)=>mergedAway[index]!==undefined||(areaCorridorDecisions[index]==='reject'&&!showRejectedCorridors)?null:<option key={index} value={index}>Korridor {index+1}, {(areaEditedLength(index)??getGeographicLength(candidate.line,{projection:'EPSG:3857'})).toFixed(1)} m, {areaCorridorDecisions[index]==='keep'?'behåll':areaCorridorDecisions[index]==='reject'?'avfärdad':'ej granskad'}</option>)}</select>{activeOsmCandidate!==null&&osmCandidates[activeOsmCandidate]&&<div><p>Ursprunglig korridor: {getGeographicLength(osmCandidates[activeOsmCandidate].line,{projection:'EPSG:3857'}).toFixed(1)} m.{areaEditedLength(activeOsmCandidate)!==null&&<> Redigerat förslag: <strong>{areaEditedLength(activeOsmCandidate)?.toFixed(1)} m</strong>.</>}</p>{osmDraftCount>0&&draftAreaCorridor!==null&&draftAreaCorridor!==activeOsmCandidate&&<p role="status" className="hint">Det redigerbara utkastet och de orange anslutningspunkterna hör fortfarande till korridor {draftAreaCorridor+1}. Klicka på Kopiera korridor till redigerbart utkast för att byta arbetssträcka. Det aktuella utkastet sparas i den här analysen innan du byter.</p>}<div style={{display:'grid',gap:12,margin:'12px 0',padding:12,border:'1px solid #e4e7ec',borderRadius:12}}><div style={{display:'flex',gap:8,flexWrap:'wrap'}}><button type="button" style={{border:'1px solid #d0d5dd',borderRadius:8,padding:'8px 12px',background:'#fff',color:'#344054'}} onClick={()=>updateAreaCorridorDecision(activeOsmCandidate,'keep')}>Behåll</button><button type="button" style={{border:'1px solid #d0d5dd',borderRadius:8,padding:'8px 12px',background:'#fff',color:'#344054'}} onClick={()=>{updateAreaCorridorDecision(activeOsmCandidate,'reject');setAreaAction('review');}}>Avfärda</button>{areaCorridorDecisions[activeOsmCandidate]&&<button type="button" onClick={()=>updateAreaCorridorDecision(activeOsmCandidate,null)}>Ångra beslut</button>}</div>{areaAction==='review'?<><strong>Justera förslag</strong>{draftAreaCorridor===activeOsmCandidate&&<><label>Vägtyp<select value={corridorTags(areaDraftsRef.current[activeOsmCandidate]).highway} onChange={e=>updateCorridorTags(activeOsmCandidate,{highway:e.target.value})}><option value="footway">Gångväg (footway)</option><option value="path">Stig (path)</option><option value="pedestrian">Gågata (pedestrian)</option><option value="steps">Trappa (steps)</option></select></label><label>Beläggning (valfri)<input value={corridorTags(areaDraftsRef.current[activeOsmCandidate]).surface} onChange={e=>updateCorridorTags(activeOsmCandidate,{surface:e.target.value})}/></label></>}<button type="button" onClick={()=>{useCandidateAsDraft(osmCandidates[activeOsmCandidate],activeOsmCandidate);setAreaAction('edit');setOsmEditMode('modify');}}>Redigera geometri</button><button type="button" onClick={()=>{setAreaAction('merge');setMergeCorridor(null);setMergedCorridor(null);setOsmStatus('');}}>Sammanfoga korridorer</button><button type="button" onClick={()=>{useCandidateAsDraft(osmCandidates[activeOsmCandidate],activeOsmCandidate);validateAreaTopology();}}>Kontrollera topologi</button><button type="button" onClick={()=>{if(draftAreaCorridorRef.current!==activeOsmCandidate)useCandidateAsDraft(osmCandidates[activeOsmCandidate],activeOsmCandidate);validateAreaTopology(true);}}>Godkänn och spara</button>{mergeHistoryRef.current.length>0&&<button type="button" onClick={()=>{if(window.confirm('Ångra senaste sammanfogningen? Ändringar som gjorts efter sammanfogningen återställs också.'))undoCorridorMerge();}}>Ångra senaste sammanfogning</button>}<button type="button" disabled={!osmWalkwayStatus.includes('tillgängliga för snappning')} onClick={()=>{useCandidateAsDraft(osmCandidates[activeOsmCandidate],activeOsmCandidate);setAreaAction('anchors');}}>Justera OSM-anslutningar</button></>:areaAction==='merge'?<><strong>Sammanfoga korridorer</strong><p className="hint">Välj den andra korridoren direkt i kartan eller i listan.</p><span style={{color:'#be185d'}}>● Korridor {activeOsmCandidate+1}</span><label style={{color:'#6941c6'}}>● Andra korridoren<select value={mergeCorridor??''} onChange={event=>{setMergeCorridor(event.target.value===''?null:Number(event.target.value));setMergedCorridor(null);setOsmStatus('');}}><option value="">Välj korridor</option>{osmCandidates.map((_,i)=>i===activeOsmCandidate||mergedAway[i]!==undefined||areaCorridorDecisions[i]==='reject'?null:<option key={i} value={i}>Korridor {i+1}</option>)}</select></label><button type="button" style={{background:'#6941c6',color:'#fff',border:'1px solid #6941c6',borderRadius:8,padding:10}} disabled={mergeCorridor===null||mergeCorridor===activeOsmCandidate} onClick={previewCorridorMerge}>Förhandsvisa sammanfogning</button>{mergedCorridor&&<button type="button" onClick={confirmCorridorMerge}>Bekräfta sammanfogning</button>}{osmStatus&&<p role="status">{osmStatus}</p>}<button type="button" onClick={()=>{setAreaAction('review');setMergeCorridor(null);setMergedCorridor(null);setOsmStatus('');}}>Avbryt</button></>:areaAction==='edit'?<><p className="hint">Dra brytpunkter för att flytta dem. Dra på linjen för att lägga till en punkt. Alt + klick på en brytpunkt tar bort den.</p><button type="button" onClick={()=>{setOsmEditMode('idle');setAreaAction('review');}}>Klar</button></>:<><p className="hint">Placera anslutningspunkterna på befintliga OSM-vägar.</p><button type="button" onClick={()=>prepareAreaAnchors()}>Flytta anslutningspunkter</button><button type="button" onClick={()=>{setEditingOsmAnchors(false);setAreaAction('review');}}>Klar</button></>}</div><p className="hint">{osmWalkwayStatus}</p><p className="hint">Orange punkter är preliminära. Gröna punkter har en vald OSM-anslutning. Topologin måste fortfarande kontrolleras vid export. Verifierad .osc-export för områdeskorridorer återstår.</p></div>}{osmStatus&&<p role="status">{osmStatus}</p>}</>}</section>:!selectedCase?<p>Välj ett granskningsärende först.</p>:<><p>Ärende: <strong>{selectedCase.case_id}</strong></p><p className="hint">Skapa eller rita ett utkast direkt i kartan. GKM-kopian är en utgångspunkt, inte en verifierad saknad OSM-förbindelse.</p>{candidateSearchMessage&&<p role="status">{candidateSearchMessage}</p>}{provisionalGapsError&&<p role="alert">{provisionalGapsError} Kör skriptet analyze_amhult_provisional_osm_gaps.py för att skapa filen lokalt.</p>}<section style={{border:'1px solid #ddd',borderRadius:6,padding:10,marginBottom:12}}><h3>Generell avvikelseanalys</h3><p className="hint">Kandidaterna markerar skillnader mellan GKM och OTP. De är inte verifierade OSM-fel eller färdiga redigeringsförslag. Lila K markerar centrum, grön I ingång och röd U utgång. Lila linjer visar analyserade GKM-avvikelser, vald kandidat markeras rosa. Markörerna är analyspositioner, inte verifierad OSM-geometri.</p>{divergenceError&&<p role="alert">{divergenceError}</p>}{divergenceSegmentsError&&<p role="alert">{divergenceSegmentsError} Kör analysskriptet och lägg till den genererade filen i projektet.</p>}{!divergenceData&&!divergenceError&&<p>Läser kandidatunderlag...</p>}{divergenceData&&!showDivergences&&<p>Avvikelselagret är avstängt under Kartlager.</p>}{divergenceData&&showDivergences&&<p>{selectedDivergences.length?`${selectedDivergences.length} kandidater kopplade till ärendet.`:'Inga kandidater kopplade till detta ärende i paranalysen.'}</p>}{selectedDivergences.map(candidate=><div key={candidate.id} style={{padding:'6px 0',borderTop:'1px solid #ddd'}}><strong>{candidate.id}</strong><p>Berörda par: {candidate.affectedPairs}, segment: {candidate.segmentInstances}. Medianlängd: {candidate.medianLength===null?'saknas':candidate.medianLength.toLocaleString('sv-SE',{maximumFractionDigits:1})+' m'}. Största avstånd GKM till OTP: {candidate.maxDistance===null?'saknas':candidate.maxDistance.toLocaleString('sv-SE',{maximumFractionDigits:1})+' m'}.</p><button type="button" onClick={()=>{setHighlightedDivergence(candidate.id);const features=[...divergenceSource.current.getFeatures(),...divergenceSegmentSource.current.getFeatures(),...provisionalGapSource.current.getFeatures()].filter(f=>f.get('candidate_id')===candidate.id);const extent=createEmpty();for(const f of features){const e=f.getGeometry()?.getExtent();if(e)extend(extent,e);}if(!isEmpty(extent))mapRef.current?.getView().fit(extent,{padding:[100,100,100,100],maxZoom:18,duration:250});}}>Visa kandidat i kartan</button>{provisionalGaps?.features.filter(f=>f.properties?.candidate_id===candidate.id).map((gap,index)=><div key={index} style={{marginTop:8,padding:8,border:'1px solid #16a34a',borderRadius:6}}><strong>Möjlig saknad OSM-sträcka: {Number(gap.properties?.length_m??0).toLocaleString('sv-SE')} m</strong><p className="hint">Grön linje är GKM-förslaget. Orange punkter och streckade linjer visar preliminära OSM-anslutningar.</p><label><input type="checkbox" checked={showOsmConnections} onChange={e=>setShowOsmConnections(e.target.checked)}/> Visa föreslagna anslutningar</label><button type="button" onClick={()=>{if(highlightedDivergence!==candidate.id){setHighlightedDivergence(candidate.id);setEditingOsmAnchors(true);setOsmEditMode('idle');}else setEditingOsmAnchors(v=>!v);}}>{editingOsmAnchors&&highlightedDivergence===candidate.id?'Avsluta redigering av anslutningar':'Flytta anslutningspunkter i kartan'}</button>{editingOsmAnchors&&<p className="hint">Dra orange punkter längs befintliga OSM-gångvägar när OSM-underlaget är laddat. Utan underlag är flyttning avstängd. Inga noder skapas automatiskt.</p>}<p className="hint" role="status">{osmWalkwayStatus}</p>{Array.isArray(gap.properties?.endpoint_checks)&&(gap.properties.endpoint_checks as Array<Record<string,unknown>>).map((check,i)=><p key={i} className="hint">{i===0?'Start':'Slut'}: OSM-way {String(check.nearest_walkable_osm_way_id??'?')}, {String(check.distance_to_way_m??'?')} m till föreslagen anslutningspunkt. {check.connection_requires_new_node?'Ny nod föreslagen.':'Befintlig nod möjlig.'} Ej godkänd.</p>)}<button type="button" onClick={()=>{const features=new GeoJSON().readFeatures({type:'FeatureCollection',features:[gap]},{dataProjection:'EPSG:4326',featureProjection:'EPSG:3857'});const geometry=features[0]?.getGeometry();if(!(geometry instanceof LineString))return;const proposal=connectedProposal&&highlightedDivergence===candidate.id?connectedProposal:geometry;connectedDraftCandidateRef.current=candidate.id;osmDraftSource.current.clear();osmDraftSource.current.addFeature(new Feature(proposal.clone()));setOsmDraftCount(1);setOsmEditMode('idle');setOsmStatus('Rödrosa streckad linje med vit kontur är nu aktivt OSM-utkast. Välj Redigera linjens punkter för att ändra geometrin.');setHighlightedDivergence(candidate.id);}}>Använd som redigerbart förslag</button></div>)}</div>)}</section><button type="button" disabled={osmAnalysisBusy||!routeFiles.length} onClick={analyzeSelectedOsm}>{osmAnalysisBusy?'Analyserar...':'Hitta GKM-sträckor som saknas i OSM'}</button>{osmAnalysisSummary&&<p className="hint">{osmAnalysisSummary}</p>}{sidebarPerspective==='routes'&&osmCandidates.map((candidate,index)=><div key={index} style={{border:activeOsmCandidate===index?'2px solid #0e7490':'1px solid #ddd',padding:'8px',marginBottom:'8px',borderRadius:'6px'}}><p>Kandidat {index+1}: {candidate.length.toFixed(1)} m, {candidate.kind==='network'?'nätverksavvikelse':'geometrisk avvikelse'}. Närmaste OSM-vägar: {candidate.startWay} och {candidate.endWay}.</p><button type="button" onClick={()=>useCandidateAsDraft(candidate,index)}>{activeOsmCandidate===index?'Vald kandidat, använd igen':'Använd som redigerbart förslag'}</button></div>)}<details><summary>Manuellt alternativ</summary><button type="button" onClick={useGkmAsOsmDraft}>Använd GKM-geometri som utkast</button></details><button type="button" onClick={()=>setOsmEditMode(osmEditMode==='draw'?'idle':'draw')}>{osmEditMode==='draw'?'Avbryt ritning':'Rita ny linje i kartan'}</button><button type="button" disabled={!osmDraftCount} onClick={()=>setOsmEditMode(osmEditMode==='modify'?'idle':'modify')}>{osmEditMode==='modify'?'Avsluta redigering':'Redigera linjens punkter'}</button><button type="button" disabled={!osmDraftCount} onClick={()=>{osmDraftSource.current.clear();connectedDraftCandidateRef.current=null;setOsmDraftCount(0);setOsmEditMode('idle');setOsmStatus('Utkastet rensat.');}}>Rensa utkast</button><p role="status">{osmDraftCount?'Aktivt OSM-utkast finns i kartan, '+(osmEditMode==='modify'?'redigering av linjens punkter är på.':'välj Redigera linjens punkter för att justera det.'):'Inget utkast skapat.'}</p><label>Vägtyp<select value={osmHighway} onChange={e=>setOsmHighway(e.target.value)}><option value="footway">Gångväg (footway)</option><option value="path">Stig (path)</option><option value="pedestrian">Gågata (pedestrian)</option><option value="steps">Trappa (steps)</option></select></label><label>Beläggning (valfri)<input value={osmSurface} onChange={e=>setOsmSurface(e.target.value)} placeholder="Till exempel asphalt"/></label><label>Granskningskommentar<textarea rows={3} value={osmNote} onChange={e=>setOsmNote(e.target.value)}/></label><div><strong>Beslut för vald kandidat</strong><p className="hint">Kandidat: {highlightedDivergence??'ingen vald'}</p><button type="button" disabled={!osmDraftCount||!highlightedDivergence} onClick={()=>saveOsmQueueEntry('draft')}>Spara som påbörjad</button><button type="button" disabled={!osmDraftCount||!highlightedDivergence} onClick={()=>saveOsmQueueEntry('approved')}>Godkänn förslag</button><button type="button" disabled={!osmDraftCount||!highlightedDivergence} onClick={()=>saveOsmQueueEntry('rejected')}>Avvisa förslag</button></div><button type="button" disabled={!osmDraftCount} onClick={exportOsmDraft}>Exportera OSM-utkast för JOSM (.osm)</button><p className="hint">Exporten skapar en JOSM-granskningsfil med nya gångvägar och anslutningsnoder i befintliga OSM-vägar. Vid export hämtas aktuella versioner och taggar från OSM. Om nätverket har ändrats eller uppgifterna inte kan hämtas stoppas exporten. Granska filen i JOSM före eventuell uppladdning. Ingen data skickas till OSM.</p>{osmStatus&&<p role="status">{osmStatus}</p>}</>}</div>}{tab==="information"&&<div><h2>{inspected==="stop"?"Hållplatsläge":inspected==="gkm"?"GKM-gånglänk":inspected==="otp"?"OTP-rutt":"Klicka på kartan"}</h2>{inspected==="stop"&&<>{detail("GID",pointInfo?.id)}{detail("Roll",pointInfo?.role)}<p className="hint">Namn, läge och giltighet kräver kompletterad export från GWS.</p></>}{(inspected==="gkm"||inspected==="otp")&&<>{detail("Från GID",selectedCase?.start_gid)}{detail("Till GID",selectedCase?.end_gid)}{Object.entries(selectedProperties??{}).filter(([key])=>key!=="case_id").map(([key,value])=><div key={key}>{detail(key,value)}</div>)}<p className="hint">Hastighet, tid och giltighet behöver tillföras från källdata.</p></>}</div>}{tab==="comparison"&&<div><h2>Jämförelse</h2>{detail("Från GID",selectedCase?.start_gid)}{detail("Till GID",selectedCase?.end_gid)}{detail("GKM",metricFormat(gkmValue))}{detail("OTP",metricFormat(otpValue))}{detail("Skillnad (OTP − GKM)",metricDifference===null?'Ej tillgängligt':(metricDifference>0?'+':'')+metricFormat(metricDifference<0?-metricDifference:metricDifference)+(metricDifference<0?(comparisonMode==='time'?' snabbare':' kortare'):'')+(metricDifference>0?(comparisonMode==='time'?' långsammare':' längre'):''))}{detail("Skillnad i procent",metricPercent===null?'Ej tillgängligt':(metricPercent>0?'+':'')+metricPercent.toLocaleString('sv-SE',{maximumFractionDigits:1})+' %')}<h3>Geometrisk överensstämmelse</h3>
 {detail("Kvalitetskategori",qualityLabel(selectedCase?.quality_category))}
 {detail("Symmetrisk linjetäckning",qualityPercent("symmetric_line_coverage_pct"))}
 {detail("GKM nära OTP",qualityPercent("gkm_line_near_otp_pct"))}
 {detail("OTP nära GKM",qualityPercent("otp_line_near_gkm_pct"))}
 {detail("Hausdorffavstånd",qualityMeters("hausdorff_distance_m"))}
 <p className="hint">Geometrisk överensstämmelse mäts med 5 meters tolerans. Låg överensstämmelse visar avvikande vägval, inte fel i GKM.</p>
-{comparisonMode==='time'&&<p className="hint">Visar källornas rapporterade tider. Tiderna kan bygga på olika hastighetsmodeller.</p>}</div>}{tab==="review"&&<><h2>{selectedCase?.case_id??'Inget fall valt'}</h2>{selectedCase&&<><p>StopPoints: {stopLabel(selectedCase.start_stop_point,selectedCase.start_gid)} → {stopLabel(selectedCase.end_stop_point,selectedCase.end_gid)}</p><p>Skillnad OTP jämfört med GKM: <strong>{comparisonFor(selectedCase)}</strong>.</p><p className="hint">Kontrollera underlag, trappor, lutning, hinder och tillgänglighet. GKM:s ursprungliga motivering är inte dokumenterad.</p><label>Beslut<select value={review.decision} onChange={e=>update('decision',e.target.value)}><option value="">Välj bedömning</option>{decisions.map(d=><option key={d.value} value={d.value}>{d.label}</option>)}</select></label><label>Orsak<select value={review.reason} onChange={e=>update('reason',e.target.value)}>{reasons.map(r=><option key={r} value={r}>{r||'Välj orsak'}</option>)}</select></label><label>Kommentar<textarea rows={5} value={review.comment} onChange={e=>update('comment',e.target.value)} placeholder="Vad motiverar bedömningen?"/></label><label>Granskare<input value={review.reviewer} onChange={e=>update('reviewer',e.target.value)} placeholder="Namn"/></label><p className="hint">Bedömningar finns endast i den här öppna sidan tills de exporteras. Exportera innan du stänger eller laddar om.</p></>}</>}</aside></main></div></div>;
+{comparisonMode==='time'&&<p className="hint">Visar källornas rapporterade tider. Tiderna kan bygga på olika hastighetsmodeller.</p>}</div>}</aside></main></div><section hidden={activeView!=="queue"} style={{padding:"20px 24px",maxWidth:1000,margin:"0 auto",width:"100%",boxSizing:"border-box"}}><h2>Granskningskö</h2>{queueOpenError&&<p role="alert">{queueOpenError}</p>}<section style={{border:'1px solid #ddd',borderRadius:6,padding:10,marginBottom:12}}>
+<h3>Granskningskö</h3>
+<p className="hint">Prototyp: sparas endast i den här webbläsaren. Välj godkända förslag för bulkexport till .osc. Gemensam lagring återstår.</p>
+<p>{Object.values(osmQueue).filter(e=>e.status==='approved').length} godkända, {Object.values(osmQueue).filter(e=>e.status==='draft').length} påbörjade, {Object.values(osmQueue).filter(e=>e.status==='rejected').length} avvisade.</p>
+<label>Visa status <select value={osmQueueFilter} onChange={e=>setOsmQueueFilter(e.target.value as typeof osmQueueFilter)}><option value="all">Alla</option><option value="draft">Påbörjade</option><option value="approved">Godkända</option><option value="rejected">Avvisade</option><option value="stale">Behöver godkännas på nytt</option></select></label><p><button type="button" onClick={()=>setOsmExportSelection(Object.entries(osmQueue).filter(([id,e])=>isExportable(id,e)).map(([id])=>id))}>Markera alla godkända</button> <button type="button" onClick={()=>setOsmExportSelection([])}>Avmarkera</button></p><p>{osmExportSelection.filter(id=>isExportable(id,osmQueue[id])).length} godkända markerade för export.</p><p><button type="button" disabled={!osmExportSelection.some(id=>isExportable(id,osmQueue[id]))} onClick={()=>{void exportOsmChange();}}>Exportera markerade till OSMChange (.osc)</button></p>
+{queueExportStatus&&<p role="status">{queueExportStatus}</p>}
+{groupQueue(Object.fromEntries(Object.entries(osmQueue).filter(([,e])=>osmQueueFilter==='all'||e.status===osmQueueFilter)),Object.fromEntries((data?.cases??[]).flatMap(c=>(c.stop_areas??[]).map(a=>[a.gid,a.name??a.gid]))),Object.fromEntries((data?.cases??[]).map(c=>[c.case_id,(c.stop_areas??[]).map(a=>a.gid)]))).map(group=><section key={group.key}><h3>{group.name} ({group.items.length})</h3>{group.items.map(({id,entry:e,label})=><div key={id} style={{padding:'6px 0',borderTop:'1px solid #ddd'}}><strong title={id}>{label}</strong> {isExportable(id,e)&&<label><input type="checkbox" checked={osmExportSelection.includes(id)} onChange={event=>setOsmExportSelection(previous=>event.target.checked?[...new Set([...previous,id])]:previous.filter(value=>value!==id))}/> Ta med i export</label>}<p className="hint">{e.status==='approved'?'Godkänd':e.status==='rejected'?'Avvisad':e.status==='stale'?'Behöver godkännas på nytt':'Påbörjad'}, {new Date(e.updatedAt).toLocaleString('sv-SE')}</p><button type="button" onClick={()=>openQueueEntry(id)}>Öppna sparat förslag</button></div>)}</section>)}
+</section></section></div>;
 }

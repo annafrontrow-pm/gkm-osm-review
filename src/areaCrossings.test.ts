@@ -1,0 +1,26 @@
+import {describe,it,expect} from 'vitest';
+import {findAreaCrossings,type CrossingWay} from './areaCrossings';
+const line=[[0,0],[20,0]];
+const way=(x=10,extra:Partial<CrossingWay>={}):CrossingWay=>({wayId:'101',vertices:[[x,-5],[x,5]],...extra});
+describe('area crossing detection',()=>{
+ it('finds an internal crossing as an unconfirmed suggestion',()=>expect(findAreaCrossings(line,[way()])).toEqual([{position:[10,0],suggestedWayId:'101'}]));
+ it('returns no crossings without ways',()=>expect(findAreaCrossings(line,[])).toEqual([]));
+ it('returns no crossings without a corridor',()=>expect(findAreaCrossings([],[way()])).toEqual([]));
+ it('ignores parallel segments',()=>expect(findAreaCrossings(line,[way(10,{vertices:[[0,2],[20,2]]})])).toEqual([]));
+ it('ignores collinear segments',()=>expect(findAreaCrossings(line,[way(10,{vertices:[[5,0],[15,0]]})])).toEqual([]));
+ it('ignores intersection beyond corridor',()=>expect(findAreaCrossings(line,[way(30)])).toEqual([]));
+ it('ignores intersection beyond way',()=>expect(findAreaCrossings(line,[way(10,{vertices:[[10,1],[10,5]]})])).toEqual([]));
+ it.each([0,20,0.05,19.95])('ignores endpoint crossing at %s',x=>expect(findAreaCrossings(line,[way(x)])).toEqual([]));
+ it.each(['yes','viaduct','movable'])('ignores bridge %s',bridge=>expect(findAreaCrossings(line,[way(10,{bridge})])).toEqual([]));
+ it.each(['yes','culvert'])('ignores tunnel %s',tunnel=>expect(findAreaCrossings(line,[way(10,{tunnel})])).toEqual([]));
+ it.each([-1,1,'2'])('ignores nonzero layer %s',layer=>expect(findAreaCrossings(line,[way(10,{layer})])).toEqual([]));
+ it('accepts explicit ground level',()=>expect(findAreaCrossings(line,[way(10,{layer:'0',bridge:'no',tunnel:'no'})])).toHaveLength(1));
+ it('ignores missing way ID',()=>expect(findAreaCrossings(line,[way(10,{wayId:''})])).toEqual([]));
+ it('respects dismissed crossings',()=>expect(findAreaCrossings(line,[way()],[],[[10,0]])).toEqual([]));
+ it('does not duplicate confirmed anchor',()=>expect(findAreaCrossings(line,[way()],[{position:[10,0],wayId:'101'}])).toEqual([]));
+ it('does not duplicate suggested anchor',()=>expect(findAreaCrossings(line,[way()],[{position:[10,0],suggestedWayId:'101'}])).toEqual([]));
+ it('deduplicates crossing at shared segment vertex',()=>expect(findAreaCrossings([[0,0],[10,0],[20,0]],[way(10,{vertices:[[10,-5],[10,0],[10,5]]})])).toHaveLength(1));
+ it('retains distinct crossings on same way',()=>expect(findAreaCrossings(line,[way(10,{vertices:[[5,-5],[5,5],[15,5],[15,-5]]})])).toHaveLength(2));
+ it('retains crossings with different ways',()=>expect(findAreaCrossings(line,[way(5),way(15,{wayId:'102'})])).toHaveLength(2));
+ it('ignores zero-length segments',()=>expect(findAreaCrossings([[0,0],[0,0],[20,0]],[way()])).toHaveLength(1));
+});
