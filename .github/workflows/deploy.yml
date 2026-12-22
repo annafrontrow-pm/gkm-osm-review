@@ -35,9 +35,18 @@ jobs:
         run: npm ci
 
       - name: Build application
-        run: npm run build
+        run: |
+          test -n "$VITE_SUPABASE_URL"
+          case "$VITE_SUPABASE_PUBLISHABLE_KEY" in
+            sb_publishable_*) ;;
+            *) echo "Missing or invalid Supabase publishable key"; exit 1 ;;
+          esac
+          npm run build
         env:
           GITHUB_PAGES: 'true'
+          VITE_REVIEW_STORAGE: 'supabase'
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
 
       - name: Unpack review data
         run: |

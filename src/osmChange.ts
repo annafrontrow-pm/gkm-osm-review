@@ -1,12 +1,15 @@
 import { toLonLat } from 'ol/proj';
-export type ExportEntry={id:string;entry:{coordinates:number[][];highway:string;surface:string;anchors?:Array<{endpoint:number;wayId:string;position:number[]}>}};
+export type ExportEntry={id:string;entry:{coordinates:number[][];highway:string;surface:string;anchors?:Array<{endpoint:number;wayId:string;position:number[];nodeId?:string}>}};
 export type VerifiedWay={ids:string[];vertices:number[][];version:string;tags:Array<[string,string]>};
 export function requiredWayIds(selectedEntries:ExportEntry[]):Set<string>{
       const usedWays=new Set<string>();
       for(const {id,entry} of selectedEntries){
         if(!Array.isArray(entry.coordinates)||entry.coordinates.length<2||!entry.coordinates.every(c=>Array.isArray(c)&&c.length>=2&&c.every(Number.isFinite)))throw new Error(id+': ogiltig sparad geometri.');
         if(!Array.isArray(entry.anchors)||entry.anchors.length<2||!entry.anchors.every(a=>Number.isInteger(a.endpoint)&&a.endpoint>=0&&/^\d+$/.test(a.wayId)&&Array.isArray(a.position)&&a.position.length>=2&&a.position.every(Number.isFinite))||new Set(entry.anchors.map(a=>a.endpoint)).size!==entry.anchors.length||!entry.anchors.some(a=>a.endpoint===0)||!entry.anchors.some(a=>a.endpoint===1))throw new Error(id+': saknar två verifierbara sparade OSM-anslutningar. Öppna och spara om förslaget.');
-        for(const anchor of entry.anchors)usedWays.add(anchor.wayId);
+        for(const anchor of entry.anchors){
+          if(anchor.nodeId!==undefined&&(typeof anchor.nodeId!=='string'||!/^[1-9]\d*$/.test(anchor.nodeId)))throw new Error(id+': ogiltigt OSM-nod-ID.');
+          usedWays.add(anchor.wayId);
+        }
       }
 
  return usedWays;
@@ -28,13 +31,23 @@ export function generateOsmChange(selectedEntries:ExportEntry[],verifiedWays:Map
 
  for(const [id,way] of verifiedWays)changes.set(id,{...way,insertions:[]});
       const sharedAnchorNodes=new Map<string,string>();
-      const snapNode=(anchor:{endpoint:number;wayId:string;position:number[]})=>{
+      const snapNode=(anchor:{endpoint:number;wayId:string;position:number[];nodeId?:string})=>{
         const key=anchor.wayId+':'+anchor.position.map(v=>v.toFixed(3)).join(':');
-        const shared=sharedAnchorNodes.get(key);
-        if(shared)return shared;
         const record=changes.get(anchor.wayId);
         if(!record)throw new Error('OSM-way saknas för anslutning.');
         const {vertices,ids}=record;
+
+        if(anchor.nodeId!==undefined){
+          const index=ids.indexOf(anchor.nodeId);
+          if(index<0||!vertices[index])throw new Error('OSM-nod '+anchor.nodeId+' finns inte längre på OSM-way '+anchor.wayId+'. Öppna och granska förslaget igen.');
+          const vertex=vertices[index];
+          const distance=Math.hypot(vertex[0]-anchor.position[0],vertex[1]-anchor.position[1]);
+          if(!Number.isFinite(distance)||distance>=0.15)throw new Error('OSM-nod '+anchor.nodeId+' har ändrad position. Öppna och granska förslaget igen.');
+          return anchor.nodeId;
+        }
+
+        const shared=sharedAnchorNodes.get(key);
+        if(shared)return shared;
         const existing=vertices.findIndex(v=>Math.hypot(v[0]-anchor.position[0],v[1]-anchor.position[1])<0.15);
         if(existing>=0)return ids[existing];
         let best={index:-1,distance:Infinity,fraction:0};

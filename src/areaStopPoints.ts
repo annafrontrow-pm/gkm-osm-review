@@ -8,3 +8,7 @@ export function uniqueAreaStopPoints<T extends {stop_point_id?: unknown}>(points
     return true;
   });
 }
+
+export function stopMarkerLabel(designation:unknown,_role:unknown,_area:boolean):string {
+  return String(designation??'').trim();
+}
