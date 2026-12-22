@@ -1,5 +1,5 @@
 export type AreaIdentity={area:string;signature:string;corridor:number};
-export type QueueEntry={status:'draft'|'approved'|'rejected'|'stale';caseId?:string;note:string;updatedAt:string;coordinates:number[][];highway:string;surface:string;anchors?:Array<{endpoint:number;wayId:string;position:number[]}>;areaIdentity?:AreaIdentity};
+export type QueueEntry={status:'draft'|'approved'|'rejected'|'stale';caseId?:string;note:string;updatedAt:string;coordinates:number[][];highway:string;surface:string;anchors?:Array<{endpoint:number;wayId:string;position:number[];nodeId?:string}>;areaIdentity?:AreaIdentity};
 export function areaApprovalId(identity:AreaIdentity):string{
  let hash=2166136261;
  for(let i=0;i<identity.signature.length;i++)hash=Math.imul(hash^identity.signature.charCodeAt(i),16777619);
@@ -24,7 +24,7 @@ export function invalidateAreaApprovals(queue:Record<string,QueueEntry>,area:str
 
 type ReviewGeometry=Pick<QueueEntry,'coordinates'|'anchors'>;
 export function invalidateChangedGeometry(queue:Record<string,QueueEntry>,identity:AreaIdentity,draft:ReviewGeometry):Record<string,QueueEntry>{
- const canonical=(anchors:QueueEntry['anchors'])=>(anchors??[]).map(a=>JSON.stringify([a.endpoint,a.wayId,a.position])).sort();
+ const canonical=(anchors:QueueEntry['anchors'])=>(anchors??[]).map(a=>JSON.stringify([a.endpoint,a.wayId,a.position,a.nodeId??null])).sort();
  let next=queue;
  for(const [id,e] of Object.entries(queue)){
   const i=e.areaIdentity;
@@ -78,5 +78,5 @@ export function reopenAreaApproval(entry:QueueEntry,area:string,signature:string
  if(Object.prototype.hasOwnProperty.call(hidden,i.corridor))return {ok:false as const,reason:'Korridoren har sammanfogats med en annan korridor.'};
  const existing=drafts[i.corridor];
  if(existing)return {ok:true as const,corridor:i.corridor,draft:structuredClone(existing)};
- return {ok:true as const,corridor:i.corridor,draft:{coordinates:structuredClone(entry.coordinates),anchors:(entry.anchors??[]).map(a=>({coordinates:[...a.position],endpoint:a.endpoint,wayId:a.wayId,nodeId:null})),...corridorTags(entry)}};
+ return {ok:true as const,corridor:i.corridor,draft:{coordinates:structuredClone(entry.coordinates),anchors:(entry.anchors??[]).map(a=>({coordinates:[...a.position],endpoint:a.endpoint,wayId:a.wayId,nodeId:a.nodeId??null})),...corridorTags(entry)}};
 }

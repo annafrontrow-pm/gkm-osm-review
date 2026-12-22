@@ -86,3 +86,53 @@ describe('reopen area queue entry',()=>{
  it('rejects legacy entry',()=>expect(reopenAreaApproval({...approved(),areaIdentity:undefined},identity.area,identity.signature,2,{},{}).ok).toBe(false));
  it('does not change stale status',()=>{const e={...approved(),status:'stale' as const};expect(reopenAreaApproval(e,identity.area,identity.signature,2,{},{}).ok).toBe(true);expect(e.status).toBe('stale');});
 });
+
+describe('OSM node identity in approval queue',()=>{
+ const withNode=(nodeId:string)=>({
+  ...entry(),
+  anchors:[{endpoint:0,wayId:'1',position:[0,0],nodeId}]
+ });
+
+ it('preserves node identity in approved snapshot',()=>{
+  const q=approveArea({},identity,withNode('123'));
+  expect(Object.values(q)[0].anchors?.[0])
+   .toMatchObject({nodeId:'123'});
+ });
+
+ it('restores node identity when reopening approval',()=>{
+  const q=approveArea({},identity,withNode('123'));
+  const result=reopenAreaApproval(
+   Object.values(q)[0],identity.area,
+   identity.signature,2,{},{});
+  expect(result).toMatchObject({
+   ok:true,
+   draft:{anchors:[{nodeId:'123'}]}
+  });
+ });
+
+ it('invalidates changed node identity',()=>{
+  const q=approveArea({},identity,withNode('123'));
+  const next=invalidateChangedGeometry(
+   q,identity,withNode('456'));
+  expect(Object.values(next)[0].status).toBe('stale');
+ });
+
+ it('invalidates removed node identity',()=>{
+  const q=approveArea({},identity,withNode('123'));
+  const next=invalidateChangedGeometry(q,identity,entry());
+  expect(Object.values(next)[0].status).toBe('stale');
+ });
+
+ it('invalidates newly assigned node identity',()=>{
+  const q=approveArea({},identity,entry());
+  const next=invalidateChangedGeometry(
+   q,identity,withNode('123'));
+  expect(Object.values(next)[0].status).toBe('stale');
+ });
+
+ it('keeps unchanged node identity',()=>{
+  const q=approveArea({},identity,withNode('123'));
+  expect(invalidateChangedGeometry(
+   q,identity,withNode('123'))).toBe(q);
+ });
+});

@@ -25,3 +25,74 @@ describe('OSMChange',()=>{
  it('rejects internal anchor away from corridor',()=>{const p=proposal();p.entry.anchors!.push({endpoint:2,wayId:'3',position:[10,5]});expect(()=>generateOsmChange([p],ways())).toThrow('intern anslutning ligger inte på korridoren');});
  it('rejects missing highway tag',()=>{const p=proposal();p.entry.highway='';expect(()=>generateOsmChange([p],ways())).toThrow('vägtyp saknas');});
 });
+
+describe('Explicit OSM node identity',()=>{
+ const withNode=(nodeId:string)=>{
+  const p=proposal();
+  p.entry.anchors![0]={
+   ...p.entry.anchors![0],
+   nodeId
+  };
+  return p;
+ };
+
+ it('uses the explicitly selected node instead of a nearby node',()=>{
+  const w=ways();
+  w.get('1')!.vertices=[[0,0],[0,0.1],[0,10]];
+  w.get('1')!.ids=['101','103','102'];
+  const r=generateOsmChange([withNode('103')],w);
+  expect(r.xml).toContain('<nd ref="103" />');
+  expect(r.xml).not.toContain('<nd ref="101" />');
+ });
+
+ it('rejects a selected node missing from the verified way',()=>{
+  expect(()=>generateOsmChange([withNode('999')],ways()))
+   .toThrow(/OSM-nod/);
+ });
+
+ it('rejects a selected node that has moved',()=>{
+  const w=ways();
+  w.get('1')!.vertices=[[0,0],[0,10]];
+  expect(()=>generateOsmChange([withNode('102')],w))
+   .toThrow(/OSM-nod/);
+ });
+
+ it('preserves explicit node identity at internal crossings',()=>{
+  const p=proposal();
+  const anchor={
+   endpoint:2,wayId:'3',position:[10,0],nodeId:'303'
+  };
+  p.entry.anchors!.push(anchor);
+  const w=ways();
+  w.get('3')!.vertices=[[10,-10],[10,0],[10,10]];
+  w.get('3')!.ids=['301','303','302'];
+  const r=generateOsmChange([p],w);
+  expect(r.xml).toContain('<nd ref="303" />');
+  expect(r.modifiedWayCount).toBe(1);
+ });
+
+ it('rejects invalid explicit node identity',()=>{
+  expect(()=>requiredWayIds([withNode('invalid')]))
+   .toThrow();
+ });
+
+ it('retains geometric matching for legacy proposals',()=>{
+  const r=generateOsmChange([proposal()],ways());
+  expect(r.xml).toContain('<nd ref="101" />');
+  expect(r.modifiedWayCount).toBe(1);
+ });
+
+ it('does not bypass explicit identity validation for shared anchors',()=>{
+  const first=proposal();
+  first.entry.anchors![0].position=[0,5];
+  first.entry.coordinates[0]=[0,5];
+
+  const second=withNode('999');
+  second.id='b';
+  second.entry.anchors![0].position=[0,5];
+  second.entry.coordinates[0]=[0,5];
+
+  expect(()=>generateOsmChange([first,second],ways()))
+   .toThrow(/OSM-nod/);
+ });
+});
